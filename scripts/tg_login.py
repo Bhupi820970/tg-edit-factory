@@ -58,7 +58,7 @@ async def main():
     print("::add-mask::" + s)
     save_secret("TG_SESSION", s)
     gh("DELETE", f"/repos/{REPO}/actions/variables/TG_CODE")
-    print("LOGGED_IN", me.first_name or "")
+    print("LOGGED_IN")
     await c.disconnect()
 
 asyncio.run(main())
