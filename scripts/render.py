@@ -455,6 +455,11 @@ async def tg_part(blob):
     plan = validate(data["plan"]); ids = data["vault_ids"]
     catalog = load_enc("data/songs_catalog.enc", {"songs": []})
     entry = next((s for s in catalog["songs"] if s["id"] == plan["song"]["catalog_id"]), None)
+    if entry is None and plan["song"].get("name"):
+        nm = norm(plan["song"]["name"])
+        entry = next((s for s in catalog["songs"] if norm(s["name"]) == nm), None) or \
+                next((s for s in catalog["songs"] if nm[:20] and nm[:20] in norm(s["name"])), None)
+        if entry: note(stage="song", resolved_by_name=entry["id"]); log("G:name")
     if entry is None:
         entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
     c = await tg_client(); ch = await channels(c)
@@ -480,6 +485,8 @@ async def tg_part(blob):
     if pm:
         parts = [pm.get("title") or "", pm.get("description") or "",
                  " ".join(("#" + h.lstrip("#")) for h in (pm.get("hashtags") or [])), pm.get("credits") or ""]
+        cr = pm.get("credits")
+        parts[3] = " | ".join(str(v) for v in cr.values() if v) if isinstance(cr, dict) else (cr or "")
         cap_txt = "\n\n".join(x.strip() for x in parts if x and x.strip())
         if len(cap_txt) > 1024:
             cut_at = cap_txt.rfind(" ", 0, 1021); cap_txt = cap_txt[:cut_at if cut_at > 800 else 1021].rstrip() + "…"

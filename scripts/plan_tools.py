@@ -50,6 +50,12 @@ def normalize_v2(p):
             for c in b.get("overlay_voiceover_cues") or []:
                 moments.append({"episode": ep(c.get("source_id")), "timestamp_or_dialogue": c.get("approx_time") or c["dialogue_start"],
                                 "dialogue": c["dialogue_start"]})
+            ap = b.get("approx_time")
+            if ap:   # pull montage shots around this time (±window)
+                hh, mm, ss = (int(x) for x in ap.split(":")); base = hh * 3600 + mm * 60 + ss
+                for k in range(-3, 5):
+                    t = max(0, base + k * 9)
+                    moments.append({"episode": ep((b.get("source_ids") or [None])[0]), "timestamp_or_dialogue": f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"})
     if not scenes: raise ValueError("v2 plan has no dialogue_clip")
     a = p["audio"]; ce = p.get("caption_engine") or {}; lay = p.get("layout") or {}; cg = p.get("color_grade") or {}
     fx = {"zoom_in_beat": "zoom_on_beat", "flash_on_kick": "beat_flash"}
@@ -64,10 +70,10 @@ def normalize_v2(p):
         "flashback": {"moments": moments, "style": "fast_cuts" if (montage or {}).get("cut_on_beats", True) else "desaturated",
                       "start_at": "beat_drop", "duration_sec": (montage or {}).get("duration_sec"),
                       "title_cards": (montage or {}).get("title_cards") or [], "voiceover": True},
-        "song": {"catalog_id": a["song_id"], "start_sec": a.get("song_start_sec"), "beat_drop_sec": None},
+        "song": {"catalog_id": a["song_id"], "name": a.get("song_name"), "start_sec": a.get("song_start_sec"), "beat_drop_sec": None},
         "audio": {"dialogue_db": a.get("dialogue_vol_db") if a.get("dialogue_vol_db") is not None else -18,
                   "montage_db": a.get("montage_vol_db") if a.get("montage_vol_db") is not None else -3},
-        "caption": {"style": ce.get("style") or "cinematic_keyword_glow", "highlight_words": [],
+        "caption": {"style": ce.get("style") or "cinematic_keyword_glow", "highlight_words": ce.get("highlight_words") or [],
                     "hook_text": lay.get("pov_header_text") or "", "hook_sec": lay.get("pov_header_duration_sec") or 3.2},
         "effects": effects, "grade": GRADES.get(cg.get("lut_preset") or "natural_clean"),
         "sharpen": cg.get("sharpen_strength") if cg.get("sharpen_strength") is not None else 0.6,
