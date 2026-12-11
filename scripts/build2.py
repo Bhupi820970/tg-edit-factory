@@ -386,9 +386,9 @@ def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag,
             info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "fullscreen_tracked" if tracked else "fullscreen_center", "faces": nf,
                          "cut_faces": cut_n, "map": (0, 1.0, 0, 0), "samples": mapped})
         else:
-            sc = bw / cw
-            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
-                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+            sc = max(bw / cw, bh / ch)
+            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=increase,"
+                  f"crop={bw}:{bh},setsar=1,unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
             mapped = [(t, [(f[0] * sc, f[1] * sc, f[2] * sc, f[3] * sc) for f in ff]) for t, ff in sm]
             info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "landscape", "faces": sum(len(ff) for _, ff in sm), "cut_faces": 0,
                          "map": (0, 1.0, 0, 0), "samples": mapped})
@@ -457,7 +457,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     def subs_of(k):
         if k not in subs: subs[k] = R.get_subs(srcs[k], infos[k][0], plan)
         return subs[k]
-    grade = plan.get("grade") or ""
+    grade = ""   # color grading/tints disabled per user preference
     sharp = min(1.5, max(0.0, float(plan.get("sharpen", 0.6))))
     # ---- dialogue blocks
     clips = []
@@ -485,9 +485,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     if th and th.get("text"):
         import top_hook
         hook_png, _hx, _hy, hh = top_hook.make_box(th["text"], th.get("style") or "white_box_above_video", 0, 0, CW, os.path.join(WORK, "tophook.png"), gap=0, y_abs=0)
-    k0, _s0, m0 = clips[0]
-    r0 = content_rect(srcs[k0], m0["st"], 6, infos[k0][1], infos[k0][2])
-    L = layout_for(mode, r0[0] / r0[1], bar=hh if mode == "zoom_crop" else 0); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
+    L = layout_for(mode, 16 / 9, bar=hh if mode == "zoom_crop" else 0); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
     QA["layout"].update({"box": [bx, by, bw, bh]})
     # ---- timeline plan: Gemini decides order/number of dialogue clips and whether there is a montage
     MAX_TOTAL = 90.0
@@ -694,13 +692,7 @@ def build(srcs, song, plan, cat_entry, out_path):
         boxfx = (f"[0:v]split=3[v0][v1][v2];[v1]scale={zw}:{zh}[vz];[v0][vz]overlay=x='-{(zw - bw) // 2}+14*sin(90*t)':y='-{(zh - bh) // 2}+10*cos(77*t)':enable='{zen}'[bx0];")
     else:
         boxfx = "[0:v]split=2[bx0][v2];"
-    if "light_leaks" in effects and fx:
-        li = 2 + len(hook_in) // 4
-        hook_in += ["-f", "lavfi", "-i", "gradients=size=540x960:c0=0xFF7A18:c1=0xFF1E56:c2=0xFFD166:x0=0:y0=0:x1=540:y1=960:speed=0.03:rate=30"]
-        lkw = "+".join(f"between(t,{b:.3f},{b + 0.35:.3f})" for b in fx[::3]) or "0"
-        boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[bxf];[{li}:v]scale={bw}:{bh},format=yuv420p[lk];[bxf][lk]blend=all_mode=screen:all_opacity=0.45:enable='{lkw}'[box];"
-    else:
-        boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
+    boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
     bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:3,eq=brightness=-0.22:saturation=0.75,scale={CW}:{CH},setsar=1[bg];"
           if (plan.get("background") or "black") != "black" else f"[v2]scale={CW}:{CH},drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +

@@ -62,8 +62,8 @@ def normalize_v2(p):
     if not scenes: raise ValueError("v2 plan has no dialogue_clip")
     a = p["audio"]; ce = p.get("caption_engine") or {}; lay = p.get("layout") or {}; cg = p.get("color_grade") or {}
     fx = {"zoom_in_beat": "zoom_on_beat", "flash_on_kick": "beat_flash", "camera_shake": "zoom_on_beat", "zoom_shake": "zoom_on_beat",
-          "velocity_ramp": "speed_ramp", "speed_ramp": "speed_ramp", "light_leaks": "light_leaks"}
-    effects = ["color_lut"] + sorted({fx[e] for e in (montage or {}).get("effects", []) if e in fx})
+          "velocity_ramp": "speed_ramp", "speed_ramp": "speed_ramp"}
+    effects = sorted({fx[e] for e in (montage or {}).get("effects", []) if e in fx})
     hw = ce.get("highlight_words") or []
     hcol = {k.upper(): v for k, v in hw.items()} if isinstance(hw, dict) else {}
     hlist = list(hw.keys()) if isinstance(hw, dict) else list(hw)
@@ -84,7 +84,7 @@ def normalize_v2(p):
                   "drop_order": a.get("beat_drop_sync_block_order")},
         "caption": {"style": ce.get("style") or "cinematic_keyword_glow", "highlight_words": hlist, "highlight_colors": hcol, 
                     "hook_text": lay.get("pov_header_text") or "", "hook_sec": lay.get("pov_header_duration_sec") or 3.2},
-        "effects": effects, "grade": GRADES.get(cg.get("lut_preset") or "natural_clean"),
+        "effects": effects, "grade": "",
         "sharpen": cg.get("sharpen_strength") if cg.get("sharpen_strength") is not None else 0.6,
         "frame_mode": "zoom_crop" if (lay.get("frame_mode") in (None, "fullscreen", "zoom_crop")) else "landscape",
         "top_hook": {"text": lay.get("top_bar_text") or lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",

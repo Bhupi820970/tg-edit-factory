@@ -10,7 +10,7 @@ BOT = os.environ.get("FILTER_BOT", "")          # bot username (secret)
 MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
 MAX_PREF, MAX = 2 * 1024 ** 3, 4 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
-BAD = re.compile(r"\b(cam|hdcam|hdts|ts|telesync|sample|trailer|screener|scr|480p|720p)\b", re.I)
+BAD = re.compile(r"\b(cam|hdcam|camrip|hdts|ts|telesync|sample|trailer|screener|scr|dvdrip|hdrip|360p|480p|540p|560p|576p|720p)\b", re.I)
 DM_MAX, JOIN_MAX = 25, 6
 
 def ep_tag(plan, ep):
@@ -21,7 +21,15 @@ def vinfo(m):
     if not d: return None
     name = next((a.file_name for a in d.attributes if isinstance(a, types.DocumentAttributeFilename)), "") or ""
     if not ((d.mime_type or "").startswith("video") or name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".webm"))): return None
-    return {"name": name, "size": d.size, "caption": (m.message or "")[:200]}
+    va = next((a for a in d.attributes if isinstance(a, types.DocumentAttributeVideo)), None)
+    return {"name": name, "size": d.size, "caption": (m.message or "")[:200], "w": getattr(va, "w", 0) or 0, "h": getattr(va, "h", 0) or 0}
+
+def _is_1080_ok(vi):
+    if not vi: return False
+    if BAD.search((vi.get("name") or "") + " " + (vi.get("caption") or "")): return False
+    w, h = vi.get("w") or 0, vi.get("h") or 0
+    if (w or h) and not (h >= 1080 or w >= 1920): return False
+    return True
 
 NOISE = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi|dubbed|dual audio|english|subbed|download|watch|official|chapter|part|the|a|an|of|and)\b", re.I)
 NOISE_Q = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi dubbed|hindi|dubbed|dual audio|download|watch online|official)\b", re.I)
@@ -185,32 +193,41 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose)
     if not pool: log("B:c0"); return None
     pool.sort(key=lambda x: x[0], reverse=True)
-    return pool[0]
+    return pool[:4]
 
 async def from_bot(c, vault, plan, ep, state):
     if state["dms"] >= DM_MAX:
         state["_hit_cap"] = True; log("B:cap"); return None
     bot = await c.get_entity(BOT)
-    best = None
+    cands = None
     for i, q in enumerate(query_variants(plan, ep)):
         if state["dms"] >= DM_MAX:
             state["_hit_cap"] = True; log("B:cap"); break
         if i: log(f"B:retry{i}"); await asyncio.sleep(random.uniform(25, 50))     # polite gap between tries
         note(stage="fetch", query=q)                                               # encrypted report only
-        best = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
-        if best: break
-    if not best: return None
-    _, line, url, rid = best; note(stage="fetch", pick=line)
-    payload = re.search(r"start=([\w-]+)", url).group(1)
-    base2 = rid
-    await asyncio.sleep(random.uniform(5, 12))
-    await flood(lambda: c.send_message(bot, "/start " + payload)); log("B:st")
-    end = time.time() + 120; msg = None
-    while time.time() < end and msg is None:
-        await asyncio.sleep(5)
-        async for m in c.iter_messages(bot, min_id=base2, limit=10):
-            if not m.out and vinfo(m): msg = m; break
-    if msg is None: log("B:nofile"); return None
+        cands = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
+        if cands: break
+    if not cands: return None
+    msg = None
+    for _, line, url, rid in cands:
+        note(stage="fetch", pick=line)
+        m_pay = re.search(r"start=([\w-]+)", url)
+        if not m_pay: continue
+        payload = m_pay.group(1)
+        last2 = await c.get_messages(bot, limit=1); base2 = max(rid, last2[0].id if last2 else 0)
+        await asyncio.sleep(random.uniform(5, 12))
+        await flood(lambda: c.send_message(bot, "/start " + payload)); log("B:st")
+        end = time.time() + 120; got = None
+        while time.time() < end and got is None:
+            await asyncio.sleep(5)
+            async for m in c.iter_messages(bot, min_id=base2, limit=10):
+                if not m.out and vinfo(m): got = m; break
+        if got is None: log("B:nofile"); continue
+        vi = vinfo(got)
+        if not _is_1080_ok(vi):
+            log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")}); continue
+        msg = got; break
+    if msg is None: return None
     await nap()
     try:
         r = await flood(lambda: c.forward_messages(vault, msg)); log("F:ok")
