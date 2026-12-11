@@ -91,7 +91,9 @@ def scene_words(clip):
         out = [(w.start, w.end, w.word.strip()) for s in segs for w in (s.words or []) if w.word.strip()]
         os.remove(wav); return out
     except Exception as e:
-        note(stage="words", err=f"{type(e).__name__}: {str(e)[:200]}"); return []
+        note(stage="words", err=f"{type(e).__name__}: {str(e)[:200]}")
+        if os.path.exists(clip + ".wav"): os.remove(clip + ".wav")
+        return []
 
 # ---------- beats ----------
 def beats_of(song):
@@ -277,11 +279,16 @@ def build(srcs, song, plan, cat_entry, out_path):
     flash = "+".join(f"between(t,{b:.3f},{b + 0.07:.3f})" for b in fx[:80]) or "0"
     zoom = "+".join(f"between(it,{b:.3f},{b + 0.18:.3f})*(1-(it-{b:.3f})/0.18)" for b in fx[:80]) or "0"
     fgw = int(W * FG) // 2 * 2
-    vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,drawbox=c=black@0.25:t=fill[bg];"
-          f"[b]scale={fgw}:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
-    if "zoom_on_beat" in effects:
-        vf += f",zoompan=z='1+0.06*({zoom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}"
-    if "beat_flash" in effects:
+    zen = "+".join(f"between(t,{b:.3f},{b + 0.13:.3f})" for b in fx[:80]) or "0"
+    vf = (f"[0:v]split=3[a][b][z];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,drawbox=c=black@0.25:t=fill[bg];"
+          f"[b]scale={fgw}:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[c1];")
+    if "zoom_on_beat" in effects and fx:
+        # punch = full-width frame for ~130 ms on each beat (still fits the canvas -> nothing cut)
+        vf += f"[z]scale={W}:-2:flags=lanczos[fz];[c1][fz]overlay=(W-w)/2:(H-h)/2:enable='{zen}'"
+    else:
+        vf += "[z]nullsink;[c1]null"
+    vf += ",setsar=1"
+    if "beat_flash" in effects and fx:
         vf += f",drawbox=c=white@0.30:t=fill:enable='{flash}'"
     vf += f",fps={FPS},format=yuv420p[v]"
     canvas = os.path.join(WORK, "canvas.mp4")
