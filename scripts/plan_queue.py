@@ -34,7 +34,7 @@ def migrate(state, files):
     state["plans"] = plans
     return state
 
-def unprocessed(state, files):
+def unprocessed(state, files, retry_failed=False):
     """Files still to do, oldest first. Same id + same modifiedTime that is final/failed(max attempts) is skipped."""
     plans = state.get("plans", {})
     out = []
@@ -43,15 +43,21 @@ def unprocessed(state, files):
         if e is None: out.append(f); continue
         same = e.get("mt") is None or e.get("mt") == f["mt"]
         if not same: out.append(f); continue                 # edited / re-uploaded -> new version
-        if e.get("status") in FINAL or e.get("status") == "failed": continue
+        if e.get("status") in FINAL: continue
+        if e.get("status") == "failed":
+            if retry_failed and e.get("reason") in ("fetch", "cap"):
+                out.append(f)
+            continue
         if e.get("attempts", 0) >= MAX_ATTEMPTS: continue    # retry/running but out of attempts
         out.append(f)
     out.sort(key=lambda f: (f["mt"], f["ct"]))
     return out
 
-def attempts_for(state, f):
+def attempts_for(state, f, retry_failed=False):
     e = state.get("plans", {}).get(f["id"])
-    return 0 if (e is None or (e.get("mt") not in (None, f["mt"]))) else e.get("attempts", 0)
+    if e is None or (e.get("mt") not in (None, f["mt"])): return 0
+    if retry_failed and e.get("status") == "failed" and e.get("reason") in ("fetch", "cap"): return 0
+    return e.get("attempts", 0)
 
 # ---------------- Drive ----------------
 def list_drive():
@@ -100,15 +106,18 @@ def check():
     manual = os.environ.get("EVENT_NAME") == "workflow_dispatch"
     if os.environ.get("PLAN_BLOB", "").strip(): return set_output(1)
     state = load_enc("data/state.enc", {})
+    retry_failed = os.environ.get("RETRY_FAILED") == "1"
+    today = datetime.date.today().isoformat()
     if not manual:
         if time.time() - state.get("auth_fail", 0) < AUTH_BACKOFF: log("Q:halt"); return set_output(0)
+        if state.get("cap_day") == today: log("Q:capday"); return set_output(0)
         try:
             if other_active_runs(): log("Q:busy"); return set_output(0)
         except Exception: log("Q:busy?")        # can't tell -> the shared concurrency group still keeps it serial
     d, files = list_drive()
     if files is None: return set_output(0)
     state = migrate(state, files)
-    todo = unprocessed(state, files)
+    todo = unprocessed(state, files, retry_failed=retry_failed)
     log(f"Q:todo={len(todo)}")
     set_output(1 if todo else 0)
 
@@ -137,30 +146,32 @@ def step(script, extra_env, n):
     """Run a repo script as a child process (fixed path, no shell); echo its coded output; report whether auth failed."""
     env = {**os.environ, **extra_env}
     p = subprocess.Popen([sys.executable, "-u", os.path.join(ROOT, script)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    auth = False
+    auth = False; cap = False
     for line in p.stdout:
         print(line, end="", flush=True)
-        if line.strip() == "E:auth": auth = True
+        ls = line.strip()
+        if ls == "E:auth": auth = True
+        elif ls == "E:cap": cap = True
     rc = p.wait()
     for src in ("report_fetch.enc", "report_render.enc", "final.enc", "contact.enc"):
         if os.path.exists(os.path.join(ROOT, src)):
             os.replace(os.path.join(ROOT, src), os.path.join(ROOT, src.replace(".enc", f"_{n}.enc")))
-    return rc, auth
+    return rc, auth, cap
 
 def cleanup():
     subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png"], cwd=ROOT)
 
 def process(plan, fid, n, state_marks=True):
-    """fetch -> render for one validated plan. returns (ok, reason, auth_failed)."""
+    """fetch -> render for one validated plan. returns (ok, reason, auth_failed, cap_hit)."""
     cleanup()
     json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
-    rc, auth = step("userbot/fetch.py", {"INLINE_RENDER": "1"}, n)
+    rc, auth, cap = step("userbot/fetch.py", {"INLINE_RENDER": "1"}, n)
     if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
-        cleanup(); return False, ("auth" if auth else "fetch"), auth
+        cleanup(); return False, ("auth" if auth else "cap" if cap else "fetch"), auth, cap
     blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
-    rc, auth = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
+    rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
     cleanup()
-    return rc == 0, ("auth" if auth else "render"), auth
+    return rc == 0, ("auth" if auth else "render"), auth, False
 
 def run():
     from common import load_enc, save_enc, note, write_report, dec_bytes
@@ -170,23 +181,24 @@ def run():
     blob = os.environ.get("PLAN_BLOB", "").strip()
     if blob:                                           # manual: one encrypted plan, no Drive
         n += 1
-        ok, why, auth = process(validate(json.loads(dec_bytes(blob.encode()))), None, n)
+        ok, why, auth, cap = process(validate(json.loads(dec_bytes(blob.encode()))), None, n)
         log(f"Q:{n}:{'done' if ok else 'fail:' + why}"); summary["done" if ok else "failed"] += 1
-        halted = auth
+        halted = auth or cap
     else:
+        retry_failed = os.environ.get("RETRY_FAILED") == "1"
         d, files = list_drive()
         if files is None: return 0
         st = load_enc("data/state.enc", {}); st = migrate(st, files); save_enc("data/state.enc", st)
         tried = set()
         while not halted:
             st = load_enc("data/state.enc", {})
-            todo = [f for f in unprocessed(st, files) if (f["id"], f["mt"]) not in tried]
+            todo = [f for f in unprocessed(st, files, retry_failed=retry_failed) if (f["id"], f["mt"]) not in tried]
             if not todo:                               # plans dropped while we were busy -> pick them up too
                 d, files = list_drive()
-                todo = [f for f in unprocessed(st, files) if (f["id"], f["mt"]) not in tried]
+                todo = [f for f in unprocessed(st, files, retry_failed=retry_failed) if (f["id"], f["mt"]) not in tried]
                 if not todo: break
             f = todo[0]; tried.add((f["id"], f["mt"])); n += 1
-            att = attempts_for(st, f) + 1
+            att = attempts_for(st, f, retry_failed=retry_failed) + 1
             mark(f["id"], mt=f["mt"], status="running", attempts=att); push_state()
             log(f"Q:{n}:start a{att}")
             try:
@@ -199,13 +211,17 @@ def run():
                 mark(f["id"], status="dup", reason="history"); summary["dup"] += 1; log(f"Q:{n}:dup"); push_state(); continue
             plan.setdefault("date", datetime.date.today().isoformat())
             note(stage="queue", n=n, title=plan["title"])
-            ok, why, auth = process(plan, f["id"], n)
+            ok, why, auth, cap = process(plan, f["id"], n)
             if ok:
                 mark(f["id"], status="done", reason=""); summary["done"] += 1; log(f"Q:{n}:done")
             elif auth:                                 # not the plan's fault: don't burn an attempt, stop, back off
                 mark(f["id"], status="retry", attempts=att - 1, reason="auth")
                 st = load_enc("data/state.enc", {}); st["auth_fail"] = int(time.time()); save_enc("data/state.enc", st)
                 log(f"Q:{n}:auth"); halted = True
+            elif cap:                                  # daily DM cap hit: don't burn attempt, wait for next UTC day
+                mark(f["id"], status="retry", attempts=att - 1, reason="cap")
+                st = load_enc("data/state.enc", {}); st["cap_day"] = datetime.date.today().isoformat(); save_enc("data/state.enc", st)
+                log(f"Q:{n}:cap"); halted = True
             else:
                 final = att >= MAX_ATTEMPTS
                 mark(f["id"], status="failed" if final else "retry", reason=why)

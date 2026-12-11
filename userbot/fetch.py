@@ -7,10 +7,10 @@ from telethon.errors import ChatForwardsRestrictedError
 from telethon.helpers import add_surrogate, del_surrogate
 
 BOT = os.environ.get("FILTER_BOT", "")          # bot username (secret)
-MIN, MAX = 300 * 1024 ** 2, 2 * 1024 ** 3
+MIN, MAX_PREF, MAX = 300 * 1024 ** 2, 2 * 1024 ** 3, 4 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
 BAD = re.compile(r"\b(cam|hdcam|hdts|ts|telesync|sample|trailer|screener|scr|480p|720p)\b", re.I)
-DM_MAX, JOIN_MAX = 5, 6
+DM_MAX, JOIN_MAX = 25, 6
 
 def ep_tag(plan, ep):
     return f"S{int(plan.get('season') or 1):02d}E{int(ep):02d}"
@@ -24,6 +24,7 @@ def vinfo(m):
 
 NOISE = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi|dubbed|dual audio|english|subbed|download|watch|official|chapter|part|the|a|an|of|and)\b", re.I)
 NOISE_Q = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi dubbed|hindi|dubbed|dual audio|download|watch online|official)\b", re.I)
+YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
 def clean_title(t):
     t = re.sub(r"[\(\[\{<].*?[\)\]\}>]", " ", t or "")
@@ -31,17 +32,27 @@ def clean_title(t):
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", " ", t)).strip()
 
 def query_variants(plan, ep):
-    """original, then simplified: clean title+year, clean title, first 3 words (+year). Max 4 tries, deduped."""
+    """Clean title first (no ':'/'-'), then without year, then core tokens without filler ('chapter'/'part'), then search_query / first 3 words. Max 5 tries."""
     yr = f" {plan['year']}" if plan.get("year") and plan["content_type"] == "movie" else ""
     tag = f" {ep_tag(plan, ep)}" if ep is not None else ""
-    ct = clean_title(plan["title"]); w = ct.split()
-    cand = [plan["title"] + yr + tag, ct + yr + tag, ct + tag]
-    if len(w) > 3: cand.append(" ".join(w[:3]) + yr + tag)
+    ct = clean_title(plan["title"])
+    core = re.sub(r"\s+", " ", NOISE.sub(" ", ct)).strip()
+    w = ct.split()
+    cand = [ct + yr + tag, ct + tag]
+    if core and norm(core) != norm(ct):
+        cand.append(core + yr + tag)
+        cand.append(core + tag)
+    for sq in (plan.get("search_queries") or []):
+        csq = clean_title(sq)
+        if csq: cand.append(csq + tag)
+    if len(w) > 3:
+        cand.append(" ".join(w[:3]) + yr + tag)
+    cand.append(plan["title"] + yr + tag)
     out, seen = [], set()
     for q in cand:
         k = norm(q)
         if k and k not in seen: seen.add(k); out.append(q.strip())
-    return out[:4]
+    return out[:5]
 
 def matches(plan, name, ep, loose=False):
     n = norm(name)
@@ -49,16 +60,49 @@ def matches(plan, name, ep, loose=False):
     if loose:    # drop filler words (chapter/part/the/movie...) so "John Wick 3 Parabellum" still matches "...Chapter 3..."
         toks = [t for t in norm(NOISE.sub(" ", clean_title(plan["title"]))).split()] or toks
     if not all(t in n.split() or t in n for t in toks): return False
-    if plan.get("year") and str(plan["year"]) not in n and plan["content_type"] == "movie": return False
+    if plan.get("year") and plan["content_type"] == "movie":
+        y = int(plan["year"])
+        yrs = [int(x) for x in YEAR_RE.findall(n)]
+        if loose:
+            if yrs and not any(abs(x - y) <= 1 for x in yrs): return False
+        else:
+            if str(y) not in n: return False
     if ep is not None and ep_tag(plan, ep).lower() not in n.replace(" ", ""): return False
     return True
 
-def rank(line):
+def rank(line, year=None):
     res = 2160 if re.search(r"2160p|4k|uhd", line, re.I) else 1080
     codec = 0 if re.search(r"\bav1\b", line, re.I) else 1
     m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|MB)", line, re.I)
     sz = int(float(m.group(1)) * (1024 ** 3 if m.group(2).upper() == "GB" else 1024 ** 2)) if m else 0
-    return (res, codec, sz), sz
+    yr_hit = 1 if (year and str(year) in line) else 0
+    pref_sz = 1 if (not sz or sz <= MAX_PREF) else 0
+    return (yr_hit, res, codec, pref_sz, sz), sz
+
+def _result_links(m):
+    """Extract (line, url) pairs from TextUrl entities or inline URL buttons carrying start= payloads."""
+    out = []
+    sg = add_surrogate(m.message or "")
+    for e in (m.entities or []):
+        if isinstance(e, types.MessageEntityTextUrl) and "start=" in (e.url or ""):
+            ls = sg.rfind("\n", 0, e.offset) + 1
+            le = sg.find("\n", e.offset)
+            le = len(sg) if le < 0 else le
+            out.append((del_surrogate(sg[ls:le]), e.url))
+    for row in (m.buttons or []):
+        for bt in row:
+            u = getattr(bt, "url", None) or ""
+            if "start=" in u:
+                out.append((getattr(bt, "text", "") or "", u))
+    return out
+
+def _is_searching(m):
+    t = norm(m.message or "")
+    return t.startswith("searching") or "searching for" in t
+
+def _is_not_found(m):
+    t = norm(m.message or "")
+    return any(p in t for p in ("not found", "no results", "couldn t find", "could not find", "not available", "check spelling", "no files", "sorry"))
 
 async def from_vault(c, vault, plan, ep, state):
     key = norm(plan["title"]) + "|" + str(plan.get("year") or "") + "|" + (ep_tag(plan, ep) if ep is not None else "")
@@ -66,45 +110,57 @@ async def from_vault(c, vault, plan, ep, state):
     if key in idx: return idx[key], key
     async for m in c.iter_messages(vault, limit=300):
         i = vinfo(m)
-        if i and matches(plan, i["name"] + " " + i["caption"], ep):
+        if i and matches(plan, i["name"] + " " + i["caption"], ep, loose=True):
             idx[key] = m.id; return m.id, key
     return None, key
 
 async def ask_bot(c, bot, q, plan, ep, state, loose):
-    """One DM to the filter bot; returns best (line, url) candidate or None. Never logs the query."""
+    """One DM to the filter bot; waits for actual start= result links (ignores 'Searching...' placeholders)."""
     last = await c.get_messages(bot, limit=1); base = last[0].id if last else 0
     await asyncio.sleep(random.uniform(5, 12))
     await flood(lambda: c.send_message(bot, q)); state["dms"] += 1; log("B:dm")
-    reply = None; end = time.time() + 90; seen_at = None
+    reply = None; end = time.time() + 90
+    searching_at = None; not_found_at = None; other_at = None
     while time.time() < end and reply is None:
-        await asyncio.sleep(5)
-        async for m in c.iter_messages(bot, min_id=base, limit=10):
+        await asyncio.sleep(4)
+        async for m in c.iter_messages(bot, min_id=base, limit=15):
             if m.out: continue
-            if m.entities: reply = m; break
-            seen_at = seen_at or time.time()          # bot answered without result links (e.g. "not found")
-        if reply is None and seen_at and time.time() - seen_at > 15: break
-    if reply is None: log("B:noreply"); return None
-    sg = add_surrogate(reply.message or ""); cands = []
-    for e in reply.entities:
-        if isinstance(e, types.MessageEntityTextUrl) and "start=" in e.url:
-            ls = sg.rfind("\n", 0, e.offset) + 1; le = sg.find("\n", e.offset); le = len(sg) if le < 0 else le
-            line = del_surrogate(sg[ls:le])
-            if BAD.search(line) or not QRE.search(line): continue
-            if not matches(plan, line, ep, loose): continue
-            k, sz = rank(line)
-            if sz and not (MIN <= sz <= MAX): continue
-            cands.append((k, line, e.url, reply.id))
+            if _result_links(m):
+                reply = m; break
+            if _is_not_found(m):
+                not_found_at = not_found_at or time.time()
+            elif _is_searching(m):
+                searching_at = searching_at or time.time()
+            else:
+                other_at = other_at or time.time()
+        if reply is None:
+            now = time.time()
+            if not_found_at and now - not_found_at > 8: break
+            if searching_at and now - searching_at > 40: break
+            if other_at and not searching_at and now - other_at > 20: break
+    if reply is None:
+        log("B:notfound" if not_found_at else "B:noreply")
+        return None
+    cands = []
+    for line, url in _result_links(reply):
+        if BAD.search(line) or not QRE.search(line): continue
+        if not matches(plan, line, ep, loose): continue
+        k, sz = rank(line, plan.get("year"))
+        if sz and not (MIN <= sz <= MAX): continue
+        cands.append((k, line, url, reply.id))
     note(stage="fetch", bot_lines=len(cands), loose=loose)
     if not cands: log("B:c0"); return None
     cands.sort(key=lambda x: x[0], reverse=True)
     return cands[0]
 
 async def from_bot(c, vault, plan, ep, state):
-    if state["dms"] >= DM_MAX: log("B:cap"); return None
+    if state["dms"] >= DM_MAX:
+        state["_hit_cap"] = True; log("B:cap"); return None
     bot = await c.get_entity(BOT)
     best = None
     for i, q in enumerate(query_variants(plan, ep)):
-        if state["dms"] >= DM_MAX: log("B:cap"); break
+        if state["dms"] >= DM_MAX:
+            state["_hit_cap"] = True; log("B:cap"); break
         if i: log(f"B:retry{i}"); await asyncio.sleep(random.uniform(25, 50))     # polite gap between tries
         note(stage="fetch", query=q)                                               # encrypted report only
         best = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
@@ -135,6 +191,7 @@ async def main():
     state = load_enc("data/state.enc", {})
     today = datetime.date.today().isoformat()
     if state.get("day") != today: state.update(day=today, dms=0, joins=0)
+    state.pop("_hit_cap", None)
     c = await tg_client(); ch = await channels(c); vault = ch["Raw_Media_Vault"]
     eps = plan.get("episodes") or [None] if plan["content_type"] != "movie" else [None]
     ids = {}
@@ -145,8 +202,12 @@ async def main():
             log("V:miss"); mid = await from_bot(c, vault, plan, ep, state)
             if mid: state["vault_index"][key] = mid
         if not mid:
-            save_enc("data/state.enc", state); log("E:nomedia"); await c.disconnect(); return 1
+            hit_cap = bool(state.pop("_hit_cap", False))
+            save_enc("data/state.enc", state)
+            log("E:cap" if hit_cap else "E:nomedia")
+            await c.disconnect(); return 1
         ids[str(ep) if ep is not None else "main"] = mid
+    state.pop("_hit_cap", None)
     save_enc("data/state.enc", state)
     await c.disconnect()
     blob = enc_bytes(json.dumps({"plan": plan, "vault_ids": ids, "artifact": os.environ.get("WANT_ARTIFACT") == "1"}).encode()).decode()

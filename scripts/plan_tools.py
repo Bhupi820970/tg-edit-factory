@@ -72,6 +72,7 @@ def normalize_v2(p):
         "v": 2, "job_id": p["job_id"], "history_key": p["history_key"],
         "date": p["job_id"][-10:] if re.search(r"\d{4}-\d{2}-\d{2}$", p["job_id"]) else __import__("datetime").date.today().isoformat(),
         "content_type": ct, "title": p["title"], "year": p.get("year"), "season": sea,
+        "search_queries": [x.get("search_query") for x in p["sources"] if x.get("search_query")],
         "episodes": sorted({s["episode"] for s in p["sources"] if s.get("episode") is not None}) if ct == "series" else [],
         "scenes": scenes,
         "flashback": {"present": montage is not None, "block_order": (montage or {}).get("order"), "moments": moments, "style": "fast_cuts" if (montage or {}).get("cut_on_beats", True) else "desaturated",
