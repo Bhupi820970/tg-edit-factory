@@ -70,3 +70,26 @@ def make(text, style, fg_top, out_png, width=2160, gap=28):
     x = (width - bw) // 2
     y = max(260, fg_top - gap - bh)
     return out_png, x, y, bh
+
+def make_box(text, style, bx, by, bw, out_png, gap=4):
+    """hook box: same width as the video box, bottom edge touching its top (gap px). White box + bold black text
+    (default) or black box + white text (clean_white_on_black). Never overlaps the picture."""
+    dark = style == "clean_white_on_black"
+    color = (255, 255, 255, 255) if dark else (12, 12, 12, 255)
+    padx, pady = 70, 44
+    for size in (104, 96, 88, 80, 72, 64):
+        lines = wrap(text, size, bw - 2 * padx)
+        if len(lines) <= 3: break
+    lines = lines[:3]
+    imgs = [draw_line(l, size, color) for l in lines]
+    th = sum(i.height for i in imgs) + 10 * (len(imgs) - 1)
+    bh = th + 2 * pady
+    canvas = Image.new("RGBA", (bw, bh), (0, 0, 0, 0)); d = ImageDraw.Draw(canvas)
+    fill = (0, 0, 0, 255) if dark else (255, 255, 255, 255)
+    d.rounded_rectangle((0, 0, bw - 1, bh - 1), radius=34, fill=fill)
+    d.rectangle((0, bh // 2, bw - 1, bh - 1), fill=fill)          # square bottom edge -> sits flush on the video
+    y = pady
+    for i in imgs:
+        canvas.alpha_composite(i, ((bw - i.width) // 2, y)); y += i.height + 10
+    canvas.save(out_png)
+    return out_png, bx, by - gap - bh, bh

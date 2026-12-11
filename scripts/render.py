@@ -472,7 +472,8 @@ async def tg_part(blob):
     song = os.path.join(WORK, "song.mp3"); await c.download_media(sm, file=song); log("P:s")
     await c.disconnect()
     out = "final.mp4"
-    total = build(srcs, song, plan, entry, out)
+    import build2
+    total = build2.build(srcs, song, plan, entry, out)
     for p in srcs.values(): os.remove(p)
     info, w, h = probe(out)
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
@@ -497,6 +498,8 @@ async def tg_part(blob):
     save_enc("data/history.enc", add_history(plan, hist))
     if data.get("artifact"):
         open("final.enc", "wb").write(enc_bytes(open(out, "rb").read())); log("AR:ok")
+    if os.path.exists("contact.png"):
+        open("contact.enc", "wb").write(enc_bytes(open("contact.png", "rb").read())); os.remove("contact.png")
     return 0
 
 if __name__ == "__main__":

@@ -44,7 +44,8 @@ def normalize_v2(p):
                            "approx_time": b.get("approx_time"), "pad": b.get("pad_sec") or [0.35, 0.45],
                            "bracket_note": b.get("context_bracket_note"), "transition_out": b.get("transition_out"),
                            "frame_mode": b.get("frame_mode") or (p.get("layout") or {}).get("frame_mode"),
-                           "crop_focus": b.get("crop_focus") or (p.get("layout") or {}).get("crop_focus") or "auto_face"})
+                           "crop_focus": b.get("crop_focus") or (p.get("layout") or {}).get("crop_focus") or "auto_face",
+                           "max_clip_sec": b.get("max_clip_sec")})
         elif b["type"] == "beat_montage" and montage is None:
             montage = b
             for c in b.get("overlay_voiceover_cues") or []:
@@ -80,7 +81,7 @@ def normalize_v2(p):
         "frame_mode": lay.get("frame_mode") or "full_9x16",
         "top_hook": {"text": lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",
                      "duration": lay.get("top_hook_duration_sec") or "full_video"} if lay.get("top_hook_text") else None,
-        "publish_meta": p.get("publish_meta"),
+        "publish_meta": p.get("publish_meta"), "background": lay.get("background") or "blur",
     }
 
 def validate(plan):

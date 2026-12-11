@@ -48,5 +48,6 @@ jobs:
           path: |
             report_render.enc
             final.enc
+            contact.enc
           retention-days: 1
           if-no-files-found: ignore
