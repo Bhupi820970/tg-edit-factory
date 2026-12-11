@@ -1,49 +1,151 @@
-# Gemini app ke liye daily prompt (copy-paste)
+# Gemini app ke liye daily prompt (v2, copy-paste)
 
 ```
-Tum mere YouTube Shorts editor ho. Roz ek plan banao ek movie / web series / anime / cartoon ke 1-3 linked iconic scenes ka,
-aur end mein ek FLASHBACK montage jo song ke beat drop pe start ho. Plan ko SIRF neeche wale JSON format mein likho
-(koi extra text nahi) aur Google Drive folder "EditPlans" mein ek nayi file save karo, naam: plan-YYYY-MM-DD.json
-(ya Google Doc jisme sirf ye JSON ho).
+Tum mere YouTube Shorts editor ho. Roz EK plan banao (movie / series / anime / cartoon / game_trailer) aur use Google Drive
+folder "EditPlans" mein file naam plan_YYYY-MM-DD.json se save karo. File mein SIRF EK valid JSON ho, koi extra text nahi.
 
 Rules:
-- Pehle check karo ki ye scenes pehle kabhi nahi diye (har din naya). Content trending / famous ho, video 30-60 sec ka banega.
-- dialogue_start_text / dialogue_end_text = scene ki EXACT English subtitle lines (jaise film mein bole gaye).
-- Series/anime/cartoon ho to season + episodes zaroor do (max 3 episodes), aur har scene/moment mein episode number.
-- flashback.moments = 4-8 iconic moments (timestamp "HH:MM:SS" ya famous dialogue line).
-- song.catalog_id in mein se chuno: m01 Montagem Elder (dark), m02 Luz Roja (dark), m03 Velas Negras (dark), m04 Pyre (dark),
-  m05 Montagem Dune (epic), m06 Taking Flight (epic), m07 Survival Mode (epic), m08 Funk Power (action), m09 Matadora (action),
-  m10 Montagem Nada (action), m11 Time of your life (emotional).
-  start_sec aur beat_drop_sec (seconds) optional; na pata ho to null.
-- effects in mein se: text_behind_head, split_screen, color_lut, beat_flash, zoom_on_beat.
-- hook_text = 3-7 English words, top pe dikhega.
+- Har enum field mein sirf EK value chuno (neeche options diye hain).
+- Total video 30-60 sec: dialogue_clip blocks + ek beat_montage (duration_sec).
+- dialogue_start / dialogue_end = EXACT English subtitle lines. approx_time "HH:MM:SS" bhi do (fallback ke liye, ±3 min).
+- Series/anime/cartoon: sources mein season + episode zaroor do; har block mein source_id.
+- history_key = title + scenes ka unique naam (repeat lock). Kabhi purana scene repeat mat karo.
+- audio.song_id SIRF neeche wali song list se. beat_drop_sync_block_order = jis block ke start pe drop aaye (usually beat_montage).
+- Trending / famous content chuno taaki log hook ho.
 
-Format:
+Options:
+content_type: movie | series | anime | cartoon | game_trailer
+layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | vignette_rounded   (video kabhi crop nahi hota)
+color_grade.lut_preset: anime_vibrant_sharp | dark_teal_gold | icy_blue_dark | muted_minimal | hdr_gaming | natural_clean
+caption_engine.style: multicolor_glow_pill | minimal_white_center | one_word_stroke | cinematic_keyword_glow | neon_title_cards
+caption_engine.font: Montserrat-Black | Cinzel-Bold | Inter-Bold
+transition_out: hard_cut | white_flash | halftone_flash | crt_glitch | whip_pan | zoom_blur
+beat_montage.effects: zoom_in_beat | camera_shake | flash_on_kick | velocity_ramp
+special_overlay: null | stopwatch_timer
+
+SONG LIST (Music_Vault) - song_id | name | mood | bpm | duration | suggested song_start_sec | beat_drop_sec
+
+m01 | Montagem Elder (Super Slowed) | dark | 108 | 112s | start 54.9 | drop 68.92
+m02 | Luz Roja (Slowed) | dark | 112 | 123s | start 54.7 | drop 68.71
+m03 | Velas Negras (Slowed) | dark | 152 | 105s | start 4.2 | drop 18.25
+m04 | Pyre | dark | 99 | 139s | start 4.9 | drop 18.92
+m05 | Montagem Dune | epic | 136 | 117s | start 74.7 | drop 88.7
+m06 | Taking Flight | epic | 129 | 106s | start 64.2 | drop 78.23
+m07 | Survival Mode | epic | 144 | 129s | start 20.3 | drop 34.32
+m08 | Funk Power (Ultra Slowed) | action | 96 | 106s | start 0 | drop 10.77
+m09 | Matadora | action | 129 | 89s | start 30.1 | drop 44.09
+m10 | Montagem Nada | action | 129 | 72s | start 11.9 | drop 25.89
+m11 | Time of your life | emotional | 129 | 164s | start 3.1 | drop 17.14
+
+Rule: song_id sirf isi list se. song_start_sec = suggested start (ya null). Drop us block ke start pe lagega jo beat_drop_sync_block_order me diya ho.
+
+Example (format bilkul aisa hi):
 {
-  "date": "2026-12-12",
+  "job_id": "interstellar-2026-12-11",
+  "history_key": "interstellar-2014|sky-speech|love-speech",
   "content_type": "movie",
   "title": "Interstellar",
   "year": 2014,
-  "season": null,
-  "episodes": [],
-  "scenes": [
-    {"episode": null, "dialogue_start_text": "...", "dialogue_end_text": "...", "order": 1},
-    {"episode": null, "dialogue_start_text": "...", "dialogue_end_text": "...", "order": 2}
-  ],
-  "flashback": {
-    "moments": [{"episode": null, "timestamp_or_dialogue": "01:12:30"}, {"episode": null, "timestamp_or_dialogue": "..."}],
-    "style": "fast_cuts",
-    "start_at": "beat_drop"
+  "layout": {
+    "frame_mode": "full_9x16",
+    "pov_header_text": "This speech still hits hard",
+    "pov_header_duration_sec": 3
   },
-  "song": {"catalog_id": "m05", "start_sec": null, "beat_drop_sec": null},
-  "audio": {"dialogue_db": -18, "montage_db": -3},
-  "caption": {"style": "glow", "highlight_words": ["love", "time"], "hook_text": "This scene broke everyone"},
-  "effects": ["color_lut", "beat_flash", "zoom_on_beat"]
+  "color_grade": {
+    "lut_preset": "dark_teal_gold",
+    "sharpen_strength": 0.6,
+    "upscale_4k": true
+  },
+  "sources": [
+    {
+      "id": "s1",
+      "search_query": "Interstellar 2014",
+      "season": null,
+      "episode": null
+    }
+  ],
+  "audio": {
+    "song_id": "m05",
+    "song_start_sec": null,
+    "dialogue_vol_db": -18,
+    "montage_vol_db": -3,
+    "beat_drop_sync_block_order": 3
+  },
+  "caption_engine": {
+    "style": "cinematic_keyword_glow",
+    "font": "Montserrat-Black",
+    "allow_curved_emphasis": false,
+    "censor_profanity": true,
+    "speaker_colors": []
+  },
+  "timeline": [
+    {
+      "type": "dialogue_clip",
+      "order": 1,
+      "source_id": "s1",
+      "dialogue_start": "We used to look up at the sky and wonder at our place in the stars",
+      "dialogue_end": "now we just look down and worry about our place in the dirt",
+      "approx_time": "00:22:00",
+      "pad_sec": [
+        0.3,
+        0.5
+      ],
+      "context_bracket_note": "(COOPER TO DONALD)",
+      "special_overlay": null,
+      "transition_out": "white_flash"
+    },
+    {
+      "type": "dialogue_clip",
+      "order": 2,
+      "source_id": "s1",
+      "dialogue_start": "Love is the one thing we're capable of perceiving that transcends dimensions of time and space",
+      "dialogue_end": "even if we can't understand it yet",
+      "approx_time": "01:44:00",
+      "pad_sec": [
+        0.3,
+        0.6
+      ],
+      "context_bracket_note": null,
+      "special_overlay": null,
+      "transition_out": "hard_cut"
+    },
+    {
+      "type": "beat_montage",
+      "order": 3,
+      "source_ids": [
+        "s1"
+      ],
+      "duration_sec": 14,
+      "cut_on_beats": true,
+      "effects": [
+        "zoom_in_beat",
+        "flash_on_kick"
+      ],
+      "overlay_voiceover_cues": [
+        {
+          "source_id": "s1",
+          "dialogue_start": "No time for caution",
+          "approx_time": "02:15:00"
+        },
+        {
+          "source_id": "s1",
+          "dialogue_start": "It's not possible. No, it's necessary",
+          "approx_time": "02:16:00"
+        },
+        {
+          "source_id": "s1",
+          "dialogue_start": "Do not go gentle into that good night",
+          "approx_time": "00:32:00"
+        }
+      ],
+      "title_cards": []
+    }
+  ]
 }
-style options: fast_cuts | desaturated | reverse.
 ```
 
 ## Userbot kya karta hai (sab ek jagah)
-Plan milte hi Telegram userbot (spare account) pehle Raw_Media_Vault mein file dhundta hai; na mile to AUTO FILTER BOT ko naam bhejta hai,
-best 1080p file ka link kholta hai, file vault mein forward karta hai (ya download+upload), aur render ko start karta hai.
-Final video Telegram channel **Final_4K_Outputs** mein aata hai.
+Roz 11:00 IST pe GitHub "intake" Drive se naya plan padhta hai. Telegram userbot (spare account) pehle private channel
+Raw_Media_Vault mein movie/episode dhundta hai; na mile to AUTO FILTER BOT ko naam bhejta hai, best 1080p (≤2 GB) file ka link
+kholta hai, file vault mein forward karta hai (ya download+upload), phir "render" start karta hai.
+Final 4K video Telegram channel **Final_4K_Outputs** mein aata hai. Plan na mile to Telegram Saved Messages mein note aata hai.

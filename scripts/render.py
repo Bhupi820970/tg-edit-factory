@@ -119,7 +119,7 @@ def assemble(segs, out):
 def ass_time(t):
     t = max(0, t); return f"{int(t//3600)}:{int(t%3600//60):02d}:{int(t%60):02d}.{int(t*100%100):02d}"
 
-def make_ass(cap_events, hook, highlight, style, fg_h4k, path, hook_in_ass=True):
+def make_ass(cap_events, hook, highlight, style, fg_h4k, path, hook_in_ass=True, hook_sec=3.2, brackets=()):
     hl = {norm(w) for w in highlight}
     cy = 3840 // 2 + fg_h4k // 2 + 120
     glow = style != "minimal"
@@ -133,6 +133,7 @@ WrapStyle: 0
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,Montserrat ExtraBold,128,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,2,0,1,9,4,8,120,120,{cy},1
 Style: Glow,Montserrat ExtraBold,128,&H00FFFFFF,&H00FFFFFF,&H0000C8FF,&H00000000,1,0,0,0,100,100,2,0,1,22,0,8,120,120,{cy},1
+Style: Note,Montserrat ExtraBold,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,2,0,1,6,3,8,140,140,{max(200, 3840 // 2 - fg_h4k // 2 - 170)},1
 Style: Hook,Montserrat ExtraBold,150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,2,0,1,10,5,8,140,140,560,1
 
 [Events]
@@ -151,7 +152,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if glow: ev.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Glow,,0,0,0,,{{\\blur14\\alpha&H60&}}{pop}{txt}")
             ev.append(f"Dialogue: 1,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{pop}{txt}")
     if hook and hook_in_ass:
-        ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(3.2)},Hook,,0,0,0,,{{\\fad(120,200)\\blur1}}{hook.upper()}")
+        ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(hook_sec)},Hook,,0,0,0,,{{\\fad(120,200)\\blur1}}{hook.upper()}")
+    for a, b, n in brackets:
+        ev.append(f"Dialogue: 2,{ass_time(a)},{ass_time(min(b, a + 3))},Note,,0,0,0,,{{\\fad(100,150)}}({n.strip('()').upper()})")
     open(path, "w").write(hdr + "\n".join(ev) + "\n")
 
 # ---------- text behind head (optional, time-boxed) ----------
@@ -205,26 +208,36 @@ def build(srcs, song, plan, cat_entry, out_path):
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
     # scenes
-    scenes = []
+    scenes = []; notes = []
     for s in sorted(plan["scenes"], key=lambda s: s["order"]):
         k = key(s.get("episode"))
         if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
         L = subs[k]
+        ap = ts(s["approx_time"]) if s.get("approx_time") else None
         sc1, r1 = find_line(L, s["dialogue_start_text"])
+        if ap is not None and (not r1 or abs(L[r1[0]][0] - ap) > 180):
+            sc1b, r1b = find_line(L, s["dialogue_start_text"], after=ap - 180, before=ap + 180)
+            if r1b: sc1, r1 = sc1b, r1b
+            elif not r1:
+                L2 = [l for l in L if ap - 1 <= l[0] <= ap + 25]
+                r1 = (L.index(L2[0]), L.index(L2[0])) if L2 else None; sc1 = -1
         if not r1: note(stage="match", miss="start", score=sc1); continue
         st = L[r1[0]][0]
         sc2, r2 = find_line(L, s["dialogue_end_text"], after=st, before=st + 60)
         en = L[r2[1]][1] if r2 else min(L[r1[1]][1] + 6, st + 20)
-        st, en = max(0, st - 0.35), en + 0.45
+        pad = s.get("pad") or [0.35, 0.45]
+        st, en = max(0, st - float(pad[0])), en + float(pad[-1])
         if en - st > 30: en = st + 30
         scenes.append((k, st, en, [(a, b, t) for a, b, t in L if a >= st - 0.1 and b <= en + 0.2]))
+        notes.append(s.get("bracket_note"))
         note(stage="match", s1=sc1, s2=sc2, dur=round(en - st, 2))
     if not scenes: log("M:0"); raise RuntimeError("no scene matched")
     log(f"M:{len(scenes)}")
     S = sum(e - s for _, s, e, _ in scenes)
     if S > 48:
         f = 48 / S; scenes = [(k, s, s + (e - s) * f, c) for k, s, e, c in scenes]; S = 48
-    total = max(30, min(60, S + 12)); M = total - S
+    fbd = (plan.get("flashback") or {}).get("duration_sec")
+    total = max(30, min(60, S + (float(fbd) if fbd else 12))); M = total - S
     tempo, beats, song_len = beats_of(song)
     song_p = plan.get("song") or {}
     drop = float(song_p.get("beat_drop_sec") if song_p.get("beat_drop_sec") is not None else (cat_entry.get("beat_drop_sec") or 0))
@@ -243,6 +256,11 @@ def build(srcs, song, plan, cat_entry, out_path):
     moments = []
     for mm in (fb.get("moments") or plan.get("montage_moments") or []):
         k = key(mm.get("episode")); t = ts(mm["timestamp_or_dialogue"])
+        if t is None or mm.get("dialogue"):
+            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+            ap = t
+            _, r = find_line(subs[k], mm.get("dialogue") or mm["timestamp_or_dialogue"], *( (ap - 180, ap + 180) if ap is not None else (0.0, 1e9)))
+            if r: t = subs[k][r[0]][0]
         if t is None:
             if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
             _, r = find_line(subs[k], mm["timestamp_or_dialogue"])
@@ -251,7 +269,8 @@ def build(srcs, song, plan, cat_entry, out_path):
     if not moments:
         moments = [(k, s + (e - s) * 0.5) for k, s, e, _ in scenes]
     log(f"MM:{len(moments)}")
-    grade = ",eq=contrast=1.07:saturation=1.18:gamma=0.98,colorbalance=rs=0.04:bs=-0.05:rh=-0.03:bh=0.04" if "color_lut" in effects else ""
+    grade = plan.get("grade") or (",eq=contrast=1.07:saturation=1.18:gamma=0.98,colorbalance=rs=0.04:bs=-0.05:rh=-0.03:bh=0.04" if "color_lut" in effects else "")
+    if plan.get("frame_mode") == "vignette_rounded": grade += ",vignette=PI/6"
     segs = []; cap_events = []; words = []; tpos = 0.0; dlg_windows = []
     for i, (k, s, e, caps) in enumerate(scenes):
         p = os.path.join(WORK, f"s{i}.mp4"); cut(srcs[k], s, e - s, p, 1.0, grade); segs.append(p)
@@ -323,7 +342,8 @@ def build(srcs, song, plan, cat_entry, out_path):
     if not sky_ok:
         make_ass(cap_events, "", cap.get("highlight_words", []), cap.get("style", "glow"), fg_h4k, ass, False); log("CAP:fb")
     hook_ass = os.path.join(WORK, "hook.ass")
-    make_ass([], hook, [], "glow", fg_h4k, hook_ass, hook_in_ass)
+    make_ass([], hook, [], "glow", fg_h4k, hook_ass, hook_in_ass, float((plan.get("caption") or {}).get("hook_sec") or 3.2),
+             [(a, b, n) for (a, b), n in zip(dlg_windows, notes) if n])
     # audio: dialogue windows -> music low, montage -> music high
     win = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in dlg_windows)
     mvol = f"if(gt({win},0),{dlg_lin:.4f},{mon_lin:.4f})"
@@ -333,7 +353,7 @@ def build(srcs, song, plan, cat_entry, out_path):
         ms = int(-offset * 1000); mus = f"[1:a]adelay={ms}|{ms},asetpts=PTS-STARTPTS"
     af = (f"{mus},aresample=48000,aformat=channel_layouts=stereo,volume='{mvol}':eval=frame,afade=t=in:d=0.4,afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2[m];"
           f"[0:a]aresample=48000[d];[d][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
-    vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p[vout]")
+    vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:{float(plan.get("sharpen", 0.6)):.2f}:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p[vout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-i", song, "-i", canvas, "-filter_complex", af + ";" + vf2,
          "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-level", "5.2", "-crf", "17", "-maxrate", "26M", "-bufsize", "52M",
