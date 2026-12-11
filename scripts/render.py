@@ -59,7 +59,9 @@ def whisper(src, out):
     wav = os.path.join(WORK, "a.wav")
     run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:a:0", "-ac", "1", "-ar", "16000", wav])
     m = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
-    segs, _ = m.transcribe(wav, vad_filter=True, beam_size=1, language="en")
+    import soundfile as sf
+    arr, _sr = sf.read(wav, dtype="float32")
+    segs, _ = m.transcribe(arr, vad_filter=True, beam_size=1, language="en")
     def f(t): return f"{int(t//3600):02d}:{int(t%3600//60):02d}:{int(t%60):02d},{int(t*1000%1000):03d}"
     with open(out, "w") as fh:
         for i, s in enumerate(segs, 1):
@@ -87,7 +89,9 @@ def scene_words(clip):
         if _WM is None: _WM = WhisperModel("base.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
         wav = clip + ".wav"
         run(["ffmpeg", "-y", "-v", "error", "-i", clip, "-ac", "1", "-ar", "16000", wav])
-        segs, _ = _WM.transcribe(wav, word_timestamps=True, beam_size=1, language="en")
+        import soundfile as sf
+        arr, _sr = sf.read(wav, dtype="float32")
+        segs, _ = _WM.transcribe(arr, word_timestamps=True, beam_size=1, language="en")
         out = [(w.start, w.end, w.word.strip()) for s in segs for w in (s.words or []) if w.word.strip()]
         os.remove(wav); return out
     except Exception as e:
