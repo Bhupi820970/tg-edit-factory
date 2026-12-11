@@ -18,6 +18,14 @@ Saari choices (scene, cuts, song, beat drop, flashback) **Gemini ke plan** se aa
    audio ducking (-18 dB dialogue, -3 dB montage), blur background + fit (video **kabhi crop nahi**), 2160x3840 60fps x264.
    Final video **Final_4K_Outputs** channel mein jaata hai, history update hoti hai, raw files delete.
 
+## Plan format
+- **v2 (primary)**: `schemas/plan_v2.schema.json` — job_id, history_key, layout (frame_mode incl. optional face-safe `zoom_crop`,
+  top_hook_text/style/duration with emoji), color_grade presets, sources[], audio (song_id, beat_drop_sync_block_order), caption_engine,
+  timeline[] (dialogue_clip / beat_montage, approx_time fallback ±3 min), publish_meta (Telegram caption, 1024-char safe).
+  `scripts/plan_tools.py` validates + normalizes it. Old v1 (`schemas/plan.schema.json`) still works.
+- zoom_crop: OpenCV face detection per shot; crop window must contain every face, else automatic no-crop (blur fit).
+- Baked-in black bars of the source are removed before layout (only pure-black rows; picture never cut).
+
 ## Privacy (repo public hai)
 - Logs sirf coded lines (jaise `S1:03 B:dm F:ok X:ok`). Titles/channel names kabhi logs mein nahi.
 - `data/*.enc` (history, songs catalog, state) encrypted hain (secret `DATA_KEY`). Reports box ki public key se encrypted artifacts.
