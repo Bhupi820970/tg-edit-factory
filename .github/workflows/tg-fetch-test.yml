@@ -1,10 +1,6 @@
 name: tg-fetch-test
 on:
   workflow_dispatch:
-    inputs:
-      query:
-        description: "search query"
-        default: "Interstellar"
 permissions:
   contents: read
 jobs:
@@ -25,7 +21,8 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
-          QUERY: ${{ inputs.query }}
+          QUERY: ${{ secrets.TEST_QUERY }}
+          TARGETS: ${{ secrets.TEST_TARGETS }}
         run: python -u scripts/tg_fetch_test.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
