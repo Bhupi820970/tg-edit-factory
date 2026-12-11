@@ -1,0 +1,46 @@
+name: seed-music
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "temporary release tag holding the encrypted song pack"
+        required: true
+permissions:
+  contents: read
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - run: pip install -q telethon pynacl librosa soundfile numpy
+      - name: Download pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern pack.enc --dir . && echo "DL:ok"
+      - name: Seed
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: python -u scripts/seed_music.py
+      - name: Commit catalog
+        run: |
+          rm -rf pack.enc songs
+          git config user.name "tgef-bot"; git config user.email "tgef-bot@users.noreply.github.com"
+          git add data/songs_catalog.enc
+          git diff --cached --quiet || (git commit -qm "catalog" && git pull -q --rebase && git push -q)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: report-seed
+          path: report_seed.enc
+          retention-days: 1
+          if-no-files-found: ignore

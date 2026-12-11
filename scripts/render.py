@@ -1,0 +1,380 @@
+"""Render the daily vertical 4K short. Never crops the movie frame (fit + blurred background)."""
+import os, sys, re, json, math, glob, asyncio, random
+sys.path.insert(0, os.path.dirname(__file__))
+from common import log, note, run, norm, load_enc, save_enc, enc_bytes, dec_bytes, write_report, ROOT
+
+W, H, FPS = 1080, 1920, 60          # work canvas; final = 2x
+FG = 0.94                           # movie width share (zoom max 1.06 -> never cut)
+WORK = "work"; os.makedirs(WORK, exist_ok=True)
+
+def probe(p):
+    j = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", p]))
+    v = next(s for s in j["streams"] if s["codec_type"] == "video")
+    return j, int(v["width"]), int(v["height"])
+
+def ts(s):
+    m = re.fullmatch(r"\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?\s*", s)
+    if not m: return None
+    h, mi, se, fr = m.groups()
+    return int(h or 0) * 3600 + int(mi) * 60 + int(se) + (float("0." + fr) if fr else 0)
+
+# ---------- subtitles ----------
+def get_subs(src, info, plan):
+    import pysubs2
+    text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+    subs = [s for s in info["streams"] if s["codec_type"] == "subtitle" and s.get("codec_name") in text_codecs]
+    subs.sort(key=lambda s: (0 if (s.get("tags", {}).get("language", "") in ("eng", "en")) else 1,
+                             1 if "forced" in json.dumps(s.get("tags", {})).lower() else 0))
+    out = os.path.join(WORK, "subs.srt")
+    if subs:
+        idx = [s["index"] for s in info["streams"]].index(subs[0]["index"])
+        run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", f"0:{subs[0]['index']}", out])
+        log("S:emb")
+    elif os.environ.get("OPENSUBTITLES_API_KEY") and opensubs(plan, out):
+        log("S:os")
+    else:
+        whisper(src, out); log("S:wh")
+    ev = pysubs2.load(out)
+    lines = []
+    for e in ev:
+        t = re.sub(r"\{[^}]*\}|<[^>]+>", "", e.text).replace("\\N", " ").strip()
+        if t: lines.append((e.start / 1000, e.end / 1000, t))
+    note(stage="subs", n=len(lines))
+    return lines
+
+def opensubs(plan, out):
+    import urllib.request, urllib.parse
+    try:
+        h = {"Api-Key": os.environ["OPENSUBTITLES_API_KEY"], "User-Agent": "tgef v1", "Content-Type": "application/json"}
+        q = urllib.parse.urlencode({"query": plan["title"], "languages": "en", **({"year": plan["year"]} if plan.get("year") else {})})
+        r = json.load(urllib.request.urlopen(urllib.request.Request("https://api.opensubtitles.com/api/v1/subtitles?" + q, headers=h), timeout=30))
+        fid = r["data"][0]["attributes"]["files"][0]["file_id"]
+        d = json.load(urllib.request.urlopen(urllib.request.Request("https://api.opensubtitles.com/api/v1/download", data=json.dumps({"file_id": fid}).encode(), headers=h), timeout=30))
+        open(out, "wb").write(urllib.request.urlopen(d["link"], timeout=60).read()); return True
+    except Exception as e:
+        note(stage="opensubs", err=type(e).__name__); return False
+
+def whisper(src, out):
+    from faster_whisper import WhisperModel
+    wav = os.path.join(WORK, "a.wav")
+    run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:a:0", "-ac", "1", "-ar", "16000", wav])
+    m = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+    segs, _ = m.transcribe(wav, vad_filter=True, beam_size=1, language="en")
+    def f(t): return f"{int(t//3600):02d}:{int(t%3600//60):02d}:{int(t%60):02d},{int(t*1000%1000):03d}"
+    with open(out, "w") as fh:
+        for i, s in enumerate(segs, 1):
+            fh.write(f"{i}\n{f(s.start)} --> {f(s.end)}\n{s.text.strip()}\n\n")
+    os.remove(wav)
+
+def find_line(lines, cue, after=0.0, before=1e9):
+    from rapidfuzz import fuzz
+    c = norm(cue); best = (0, None)
+    for i in range(len(lines)):
+        if lines[i][0] < after or lines[i][0] > before: continue
+        for k in (1, 2, 3):
+            if i + k > len(lines): break
+            txt = norm(" ".join(l[2] for l in lines[i:i + k]))
+            sc = fuzz.partial_ratio(c, txt) if len(c) < len(txt) else fuzz.ratio(c, txt)
+            if sc > best[0]: best = (sc, (i, i + k - 1))
+    return best if best[0] >= 70 else (best[0], None)
+
+_WM = None
+def scene_words(clip):
+    """word timestamps (relative to clip) via faster-whisper; [] on failure"""
+    global _WM
+    try:
+        from faster_whisper import WhisperModel
+        if _WM is None: _WM = WhisperModel("base.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+        wav = clip + ".wav"
+        run(["ffmpeg", "-y", "-v", "error", "-i", clip, "-ac", "1", "-ar", "16000", wav])
+        segs, _ = _WM.transcribe(wav, word_timestamps=True, beam_size=1, language="en")
+        out = [(w.start, w.end, w.word.strip()) for s in segs for w in (s.words or []) if w.word.strip()]
+        os.remove(wav); return out
+    except Exception as e:
+        note(stage="words", err=f"{type(e).__name__}: {str(e)[:200]}"); return []
+
+# ---------- beats ----------
+def beats_of(song):
+    import librosa, numpy as np
+    y, sr = librosa.load(song, sr=22050, mono=True)
+    tempo, bf = librosa.beat.beat_track(y=y, sr=sr)
+    bt = librosa.frames_to_time(bf, sr=sr)
+    return float(np.atleast_1d(tempo)[0]), [float(b) for b in bt], len(y) / sr
+
+# ---------- cutting ----------
+def cut(src, start, dur, out, vol=1.0, extra=""):
+    run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", src, "-t", f"{dur:.3f}",
+         "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"scale=1920:-2:flags=lanczos,setsar=1{extra},fps=60,format=yuv420p",
+         "-af", f"volume={vol},aresample=48000,aformat=channel_layouts=stereo",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-c:a", "aac", "-b:a", "256k", out])
+
+def assemble(segs, out):
+    lst = os.path.join(WORK, "list.txt")
+    open(lst, "w").write("".join(f"file '{os.path.abspath(s)}'\n" for s in segs))
+    run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out])
+
+# ---------- captions (ASS at 4K) ----------
+def ass_time(t):
+    t = max(0, t); return f"{int(t//3600)}:{int(t%3600//60):02d}:{int(t%60):02d}.{int(t*100%100):02d}"
+
+def make_ass(cap_events, hook, highlight, style, fg_h4k, path, hook_in_ass=True):
+    hl = {norm(w) for w in highlight}
+    cy = 3840 // 2 + fg_h4k // 2 + 120
+    glow = style != "minimal"
+    hdr = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 2160
+PlayResY: 3840
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Cap,Montserrat ExtraBold,128,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,2,0,1,9,4,8,120,120,{cy},1
+Style: Glow,Montserrat ExtraBold,128,&H00FFFFFF,&H00FFFFFF,&H0000C8FF,&H00000000,1,0,0,0,100,100,2,0,1,22,0,8,120,120,{cy},1
+Style: Hook,Montserrat ExtraBold,150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,1,0,0,0,100,100,2,0,1,10,5,8,140,140,560,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev = []
+    for (a, b, text) in cap_events:
+        words = text.upper().split()
+        if not words: continue
+        chunks = [words[i:i + 3] for i in range(0, len(words), 3)]
+        step = (b - a) / len(chunks)
+        for j, ch in enumerate(chunks):
+            s, e = a + j * step, a + (j + 1) * step
+            txt = " ".join(("{\\c&H00D7FF&}" + w + "{\\c&HFFFFFF&}") if norm(w) in hl else w for w in ch)
+            pop = "{\\fscx85\\fscy85\\t(0,90,\\fscx100\\fscy100)}"
+            if glow: ev.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Glow,,0,0,0,,{{\\blur14\\alpha&H60&}}{pop}{txt}")
+            ev.append(f"Dialogue: 1,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{pop}{txt}")
+    if hook and hook_in_ass:
+        ev.append(f"Dialogue: 2,{ass_time(0)},{ass_time(3.2)},Hook,,0,0,0,,{{\\fad(120,200)\\blur1}}{hook.upper()}")
+    open(path, "w").write(hdr + "\n".join(ev) + "\n")
+
+# ---------- text behind head (optional, time-boxed) ----------
+def text_behind(canvas_in, canvas_out, hook, secs=3.0):
+    import numpy as np, subprocess, cv2, mediapipe as mp
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    font = ImageFont.truetype(glob.glob("fonts/*ExtraBold*.ttf")[0], 120)
+    txt = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(txt)
+    lines = []; cur = ""
+    for w in hook.upper().split():
+        if d.textlength((cur + " " + w).strip(), font=font) > W * 0.9: lines.append(cur); cur = w
+        else: cur = (cur + " " + w).strip()
+    lines.append(cur)
+    y = int(H * 0.30)
+    for ln in lines:
+        x = (W - d.textlength(ln, font=font)) / 2
+        d.text((x, y), ln, font=font, fill=(255, 255, 255, 255), stroke_width=6, stroke_fill=(0, 0, 0, 255)); y += 135
+    glowl = txt.filter(ImageFilter.GaussianBlur(10))
+    txta = np.array(Image.alpha_composite(glowl, txt)).astype(np.float32) / 255
+    seg = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1)
+    dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", canvas_in, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p", canvas_out], stdin=subprocess.PIPE)
+    n = 0; fs = W * H * 3
+    while True:
+        b = dec.stdout.read(fs)
+        if len(b) < fs: break
+        if n < secs * FPS:
+            f = np.frombuffer(b, np.uint8).reshape(H, W, 3).astype(np.float32) / 255
+            m = seg.process((f * 255).astype(np.uint8)).segmentation_mask
+            m = cv2.GaussianBlur(m, (9, 9), 0)[..., None]
+            a = txta[..., 3:4] * min(1, n / 6)
+            comp = f * (1 - a) + txta[..., :3] * a
+            f = comp * (1 - m) + f * m
+            b = (f * 255).astype(np.uint8).tobytes()
+        enc.stdin.write(b); n += 1
+    enc.stdin.close(); enc.wait(); dec.wait()
+    if enc.returncode != 0: raise RuntimeError("tbh enc")
+
+# ---------- main build ----------
+def build(srcs, song, plan, cat_entry, out_path):
+    audio = plan.get("audio") or {}
+    dlg_lin = 10 ** (audio.get("dialogue_db", -18) / 20); mon_lin = 10 ** (audio.get("montage_db", -3) / 20)
+    effects = set(plan.get("effects") or [])
+    infos = {}; subs = {}
+    for k, p in srcs.items():
+        info, w, h = probe(p)
+        if not (h >= 1080 or w >= 1920):
+            log("Q:low"); raise RuntimeError(f"low res {w}x{h}")
+        infos[k] = (info, w, h)
+    log("Q:ok")
+    def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
+    # scenes
+    scenes = []
+    for s in sorted(plan["scenes"], key=lambda s: s["order"]):
+        k = key(s.get("episode"))
+        if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+        L = subs[k]
+        sc1, r1 = find_line(L, s["dialogue_start_text"])
+        if not r1: note(stage="match", miss="start", score=sc1); continue
+        st = L[r1[0]][0]
+        sc2, r2 = find_line(L, s["dialogue_end_text"], after=st, before=st + 60)
+        en = L[r2[1]][1] if r2 else min(L[r1[1]][1] + 6, st + 20)
+        st, en = max(0, st - 0.35), en + 0.45
+        if en - st > 30: en = st + 30
+        scenes.append((k, st, en, [(a, b, t) for a, b, t in L if a >= st - 0.1 and b <= en + 0.2]))
+        note(stage="match", s1=sc1, s2=sc2, dur=round(en - st, 2))
+    if not scenes: log("M:0"); raise RuntimeError("no scene matched")
+    log(f"M:{len(scenes)}")
+    S = sum(e - s for _, s, e, _ in scenes)
+    if S > 48:
+        f = 48 / S; scenes = [(k, s, s + (e - s) * f, c) for k, s, e, c in scenes]; S = 48
+    total = max(30, min(60, S + 12)); M = total - S
+    tempo, beats, song_len = beats_of(song)
+    song_p = plan.get("song") or {}
+    drop = float(song_p.get("beat_drop_sec") if song_p.get("beat_drop_sec") is not None else (cat_entry.get("beat_drop_sec") or 0))
+    fb = plan.get("flashback") or {}
+    if song_p.get("start_sec") is not None and fb.get("start_at") != "beat_drop":
+        offset = float(song_p["start_sec"])
+    else:
+        offset = drop - S            # flashback starts exactly on the beat drop
+    note(stage="music", drop=drop, offset=round(offset, 2))
+    tl_beats = [b - offset for b in beats if S - 0.01 <= b - offset <= total]
+    step = 1 if fb.get("style") == "fast_cuts" or tempo < 100 else 2
+    grid = tl_beats[::step] if len(tl_beats) > 2 else [S + i * 1.0 for i in range(int(M) + 1)]
+    if not grid or grid[0] > S + 0.3: grid = [S] + grid
+    grid = [g for g in grid if g < total - 0.3] + [total]
+    # montage source times
+    moments = []
+    for mm in (fb.get("moments") or plan.get("montage_moments") or []):
+        k = key(mm.get("episode")); t = ts(mm["timestamp_or_dialogue"])
+        if t is None:
+            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+            _, r = find_line(subs[k], mm["timestamp_or_dialogue"])
+            if r: t = subs[k][r[0]][0]
+        if t is not None: moments.append((k, t))
+    if not moments:
+        moments = [(k, s + (e - s) * 0.5) for k, s, e, _ in scenes]
+    log(f"MM:{len(moments)}")
+    segs = []; cap_events = []; words = []; tpos = 0.0; dlg_windows = []
+    for i, (k, s, e, caps) in enumerate(scenes):
+        p = os.path.join(WORK, f"s{i}.mp4"); cut(srcs[k], s, e - s, p, 1.0); segs.append(p)
+        ws = scene_words(p)
+        if ws: words.extend({"t0": tpos + a, "t1": tpos + b, "word": w} for a, b, w in ws)
+        else:
+            for a, b, t in caps:
+                tw = t.split(); stp = (b - a) / max(1, len(tw))
+                words.extend({"t0": tpos + a - s + q * stp, "t1": tpos + a - s + (q + 1) * stp, "word": w} for q, w in enumerate(tw))
+        dlg_windows.append((tpos, tpos + e - s)); tpos += e - s
+    mon_start = tpos
+    for j in range(len(grid) - 1):
+        d = grid[j + 1] - grid[j]
+        if d < 0.2: continue
+        k, t = moments[j % len(moments)]
+        t = t + (j // len(moments)) * 2.5
+        ex = {"desaturated": ",hue=s=0.25,eq=contrast=1.12,vignette=PI/5", "reverse": ",reverse"}.get(fb.get("style"), "")
+        p = os.path.join(WORK, f"m{j}.mp4"); cut(srcs[k], t, d, p, 0.12, ex); segs.append(p)
+        tpos += d
+    total = tpos
+    tl = os.path.join(WORK, "timeline.mp4"); assemble(segs, tl); log("C:ok")
+    for s in segs: os.remove(s)
+    # --- stage A: 1080x1920 canvas
+    fx = [b for b in tl_beats if mon_start <= b <= total]
+    flash = "+".join(f"between(t,{b:.3f},{b + 0.07:.3f})" for b in fx[:80]) or "0"
+    zoom = "+".join(f"between(it,{b:.3f},{b + 0.18:.3f})*(1-(it-{b:.3f})/0.18)" for b in fx[:80]) or "0"
+    fgw = int(W * FG) // 2 * 2
+    grade = "eq=contrast=1.07:saturation=1.18:gamma=0.98,colorbalance=rs=0.04:gs=0.0:bs=-0.05:rh=-0.03:bh=0.04," if "color_lut" in effects else ""
+    vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,eq=brightness=-0.10:saturation=1.1[bg];"
+          f"[b]{grade}scale={fgw}:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+    if "zoom_on_beat" in effects:
+        vf += f",zoompan=z='1+0.06*({zoom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}"
+    if "beat_flash" in effects:
+        vf += f",eq=brightness='0.22*({flash})':eval=frame"
+    vf += f",fps={FPS},format=yuv420p[v]"
+    canvas = os.path.join(WORK, "canvas.mp4")
+    run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-filter_complex", vf, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", canvas])
+    log("A:ok")
+    hook = (plan.get("caption") or {}).get("hook_text", "")
+    hook_in_ass = True
+    if "text_behind_head" in effects and hook:
+        try:
+            c2 = os.path.join(WORK, "canvas2.mp4"); text_behind(canvas, c2, hook); os.replace(c2, canvas); hook_in_ass = False; log("T:ok")
+        except Exception as e:
+            note(stage="tbh", err=f"{type(e).__name__}: {str(e)[:200]}"); log("T:skip")
+    # fg height in 4K
+    _, sw, sh = probe(tl)
+    fg_h4k = int(2 * fgw * sh / sw)
+    cap = plan.get("caption") or {}
+    ass = os.path.join(WORK, "caps.ass")
+    fgh = int(fgw * sh / sw)
+    lay = {"plate_x": (W - fgw) // 2, "plate_y": (H - fgh) // 2, "plate_w": fgw, "plate_h": fgh}
+    sky_ok = False
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "skycaps"))
+        import dialogue_caps as DC
+        from pathlib import Path
+        hl = {norm(x) for x in cap.get("highlight_words", [])}
+        for w in words:
+            if norm(w["word"]) in hl: w["word"] = w["word"].upper()
+        rr = DC.build(words, mon_start, lay, out_ass=Path(ass))
+        sky_ok = bool(rr); log("CAP:sky" if sky_ok else "CAP:none")
+    except Exception as e:
+        note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
+    if not sky_ok:
+        make_ass(cap_events, "", cap.get("highlight_words", []), cap.get("style", "glow"), fg_h4k, ass, False); log("CAP:fb")
+    hook_ass = os.path.join(WORK, "hook.ass")
+    make_ass([], hook, [], "glow", fg_h4k, hook_ass, hook_in_ass)
+    # audio: dialogue windows -> music low, montage -> music high
+    win = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in dlg_windows)
+    mvol = f"if(gt({win},0),{dlg_lin:.4f},{mon_lin:.4f})"
+    if offset >= 0:
+        mus = f"[1:a]atrim=start={offset:.3f},asetpts=PTS-STARTPTS"
+    else:
+        ms = int(-offset * 1000); mus = f"[1:a]adelay={ms}|{ms},asetpts=PTS-STARTPTS"
+    af = (f"{mus},aresample=48000,aformat=channel_layouts=stereo,volume='{mvol}':eval=frame,afade=t=in:d=0.4,afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2[m];"
+          f"[0:a]aresample=48000[d];[d][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
+    vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:0.6:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p[vout]")
+    run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-i", song, "-i", canvas, "-filter_complex", af + ";" + vf2,
+         "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
+         "-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-level", "5.2", "-crf", "17", "-maxrate", "26M", "-bufsize", "52M",
+         "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
+    log("X:ok")
+    os.remove(canvas); os.remove(tl)
+    note(stage="render", total=round(total, 2), scenes=len(scenes), montage_cuts=len(grid) - 1, tempo=tempo)
+    return total
+
+async def tg_part(blob):
+    from common import tg_client, channels
+    from plan_tools import validate, add_history
+    data = json.loads(dec_bytes(blob.encode()))
+    plan = validate(data["plan"]); ids = data["vault_ids"]
+    catalog = load_enc("data/songs_catalog.enc", {"songs": []})
+    entry = next((s for s in catalog["songs"] if s["id"] == plan["song"]["catalog_id"]), None)
+    if entry is None:
+        entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
+    c = await tg_client(); ch = await channels(c)
+    srcs = {}
+    for k, mid in ids.items():
+        m = await c.get_messages(ch["Raw_Media_Vault"], ids=int(mid))
+        p = os.path.join(WORK, f"src_{k}.bin"); await c.download_media(m, file=p); srcs[k] = p
+    log("P:v")
+    sm = await c.get_messages(ch["Music_Vault"], ids=int(entry["tg_message_id"]))
+    song = os.path.join(WORK, "song.mp3"); await c.download_media(sm, file=song); log("P:s")
+    await c.disconnect()
+    out = "final.mp4"
+    total = build(srcs, song, plan, entry, out)
+    for p in srcs.values(): os.remove(p)
+    info, w, h = probe(out)
+    v = next(s for s in info["streams"] if s["codec_type"] == "video")
+    note(stage="final", w=w, h=h, fps=v.get("r_frame_rate"), size=os.path.getsize(out), dur=info["format"].get("duration"))
+    c = await tg_client(); ch = await channels(c)
+    from telethon import types
+    tag = "#" + os.urandom(4).hex()
+    await c.send_file(ch["Final_4K_Outputs"], out, caption=tag, supports_streaming=True,
+                      attributes=[types.DocumentAttributeVideo(duration=int(total), w=w, h=h, supports_streaming=True)])
+    await c.disconnect(); log("U:ok")
+    hist = load_enc("data/history.enc", {})
+    save_enc("data/history.enc", add_history(plan, hist))
+    if data.get("artifact"):
+        open("final.enc", "wb").write(enc_bytes(open(out, "rb").read())); log("AR:ok")
+    return 0
+
+if __name__ == "__main__":
+    try:
+        rc = asyncio.run(tg_part(os.environ["RENDER_BLOB"]))
+    except Exception as e:
+        note(stage="render", error=f"{type(e).__name__}: {str(e)[:400]}"); log("E:render"); rc = 1
+    write_report("report_render.enc"); sys.exit(rc)

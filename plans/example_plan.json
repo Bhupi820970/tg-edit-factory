@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-11",
+  "content_type": "movie",
+  "title": "Example Movie",
+  "year": 2014,
+  "season": null,
+  "episodes": [],
+  "scenes": [
+    {
+      "episode": null,
+      "dialogue_start_text": "first line where the scene starts",
+      "dialogue_end_text": "line where the scene ends",
+      "order": 1
+    },
+    {
+      "episode": null,
+      "dialogue_start_text": "start line of the linked second scene",
+      "dialogue_end_text": "its last line",
+      "order": 2
+    }
+  ],
+  "song": {
+    "catalog_id": "m01",
+    "start_sec": 12.0,
+    "beat_drop_sec": 31.5
+  },
+  "audio": {
+    "dialogue_db": -18,
+    "montage_db": -3
+  },
+  "caption": {
+    "style": "glow",
+    "highlight_words": [
+      "love",
+      "time"
+    ],
+    "hook_text": "This scene broke everyone"
+  },
+  "effects": [
+    "color_lut",
+    "beat_flash",
+    "zoom_on_beat"
+  ],
+  "flashback": {
+    "moments": [
+      {
+        "episode": null,
+        "timestamp_or_dialogue": "01:12:30"
+      },
+      {
+        "episode": null,
+        "timestamp_or_dialogue": "a famous line said in the big moment"
+      }
+    ],
+    "style": "fast_cuts",
+    "start_at": "beat_drop"
+  }
+}

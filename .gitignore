@@ -1,3 +1,11 @@
 __pycache__/
 *.session
 .env
+work/
+*.enc.tmp
+final.mp4
+final.enc
+report_*.enc
+plan.json
+no_plan
+pack.enc
