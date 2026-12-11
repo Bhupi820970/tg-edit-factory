@@ -13,14 +13,14 @@ def drive_plans(state):
     creds = service_account.Credentials.from_service_account_info(json.loads(sa), scopes=["https://www.googleapis.com/auth/drive.readonly"])
     d = build("drive", "v3", credentials=creds, cache_discovery=False)
     q = f"'{folder}' in parents and trashed = false"
-    files = d.files().list(q=q, orderBy="createdTime desc", pageSize=10, fields="files(id,name,mimeType,createdTime)").execute().get("files", [])
+    files = d.files().list(q=q, orderBy="createdTime desc", pageSize=10, fields="files(id,name,mimeType,createdTime)", supportsAllDrives=True, includeItemsFromAllDrives=True).execute().get("files", [])
     out = []
     for f in files:
         if f["id"] in state.get("processed", []): continue
         if f["mimeType"] == "application/vnd.google-apps.document":
             txt = d.files().export(fileId=f["id"], mimeType="text/plain").execute().decode("utf-8", "ignore")
         else:
-            txt = d.files().get_media(fileId=f["id"]).execute().decode("utf-8", "ignore")
+            txt = d.files().get_media(fileId=f["id"], supportsAllDrives=True).execute().decode("utf-8", "ignore")
         out.append((f["id"], txt))
     log(f"I:d{len(out)}")
     return out

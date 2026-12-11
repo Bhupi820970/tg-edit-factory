@@ -39,8 +39,9 @@ async def main():
         log(f"M:{n}")
     await c.disconnect()
     save_enc("data/songs_catalog.enc", cat); note(stage="seed", catalog=cat["songs"])
-try:
-    asyncio.run(main()); rc = 0
-except Exception as e:
-    note(stage="seed", error=f"{type(e).__name__}: {str(e)[:300]}"); log("E:seed"); rc = 1
-write_report("report_seed.enc"); sys.exit(rc)
+if __name__ == "__main__":
+    try:
+        asyncio.run(main()); rc = 0
+    except Exception as e:
+        note(stage="seed", error=f"{type(e).__name__}: {str(e)[:300]}"); log("E:seed"); rc = 1
+    write_report("report_seed.enc"); sys.exit(rc)
