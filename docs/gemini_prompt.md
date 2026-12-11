@@ -15,7 +15,9 @@ Rules:
 
 Options:
 content_type: movie | series | anime | cartoon | game_trailer
-layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | vignette_rounded   (video kabhi crop nahi hota)
+layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | vignette_rounded | zoom_crop
+  (default no-crop. zoom_crop SIRF epic single-character shots ke liye; kisi block pe bhi "frame_mode" + "crop_focus": auto_face|left|center|right de sakte ho.
+   Face fit na ho to system khud blur_letterbox kar deta hai.)
 color_grade.lut_preset: anime_vibrant_sharp | dark_teal_gold | icy_blue_dark | muted_minimal | hdr_gaming | natural_clean
 caption_engine.style: multicolor_glow_pill | minimal_white_center | one_word_stroke | cinematic_keyword_glow | neon_title_cards
 caption_engine.font: Montserrat-Black | Cinzel-Bold | Inter-Bold

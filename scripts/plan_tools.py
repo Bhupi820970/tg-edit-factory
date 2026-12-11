@@ -42,7 +42,9 @@ def normalize_v2(p):
             scenes.append({"episode": ep(b.get("source_id")), "dialogue_start_text": b["dialogue_start"],
                            "dialogue_end_text": b.get("dialogue_end") or b["dialogue_start"], "order": len(scenes) + 1,
                            "approx_time": b.get("approx_time"), "pad": b.get("pad_sec") or [0.35, 0.45],
-                           "bracket_note": b.get("context_bracket_note"), "transition_out": b.get("transition_out")})
+                           "bracket_note": b.get("context_bracket_note"), "transition_out": b.get("transition_out"),
+                           "frame_mode": b.get("frame_mode") or (p.get("layout") or {}).get("frame_mode"),
+                           "crop_focus": b.get("crop_focus") or (p.get("layout") or {}).get("crop_focus") or "auto_face"})
         elif b["type"] == "beat_montage" and montage is None:
             montage = b
             for c in b.get("overlay_voiceover_cues") or []:
