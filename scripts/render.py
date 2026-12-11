@@ -249,9 +249,10 @@ def build(srcs, song, plan, cat_entry, out_path):
     if not moments:
         moments = [(k, s + (e - s) * 0.5) for k, s, e, _ in scenes]
     log(f"MM:{len(moments)}")
+    grade = ",eq=contrast=1.07:saturation=1.18:gamma=0.98,colorbalance=rs=0.04:bs=-0.05:rh=-0.03:bh=0.04" if "color_lut" in effects else ""
     segs = []; cap_events = []; words = []; tpos = 0.0; dlg_windows = []
     for i, (k, s, e, caps) in enumerate(scenes):
-        p = os.path.join(WORK, f"s{i}.mp4"); cut(srcs[k], s, e - s, p, 1.0); segs.append(p)
+        p = os.path.join(WORK, f"s{i}.mp4"); cut(srcs[k], s, e - s, p, 1.0, grade); segs.append(p)
         ws = scene_words(p)
         if ws: words.extend({"t0": tpos + a, "t1": tpos + b, "word": w} for a, b, w in ws)
         else:
@@ -266,7 +267,7 @@ def build(srcs, song, plan, cat_entry, out_path):
         k, t = moments[j % len(moments)]
         t = t + (j // len(moments)) * 2.5
         ex = {"desaturated": ",hue=s=0.25,eq=contrast=1.12,vignette=PI/5", "reverse": ",reverse"}.get(fb.get("style"), "")
-        p = os.path.join(WORK, f"m{j}.mp4"); cut(srcs[k], t, d, p, 0.12, ex); segs.append(p)
+        p = os.path.join(WORK, f"m{j}.mp4"); cut(srcs[k], t, d, p, 0.12, grade + ex); segs.append(p)
         tpos += d
     total = tpos
     tl = os.path.join(WORK, "timeline.mp4"); assemble(segs, tl); log("C:ok")
@@ -276,13 +277,12 @@ def build(srcs, song, plan, cat_entry, out_path):
     flash = "+".join(f"between(t,{b:.3f},{b + 0.07:.3f})" for b in fx[:80]) or "0"
     zoom = "+".join(f"between(it,{b:.3f},{b + 0.18:.3f})*(1-(it-{b:.3f})/0.18)" for b in fx[:80]) or "0"
     fgw = int(W * FG) // 2 * 2
-    grade = "eq=contrast=1.07:saturation=1.18:gamma=0.98,colorbalance=rs=0.04:gs=0.0:bs=-0.05:rh=-0.03:bh=0.04," if "color_lut" in effects else ""
-    vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,eq=brightness=-0.10:saturation=1.1[bg];"
-          f"[b]{grade}scale={fgw}:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+    vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:2,drawbox=c=black@0.25:t=fill[bg];"
+          f"[b]scale={fgw}:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
     if "zoom_on_beat" in effects:
         vf += f",zoompan=z='1+0.06*({zoom})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}"
     if "beat_flash" in effects:
-        vf += f",eq=brightness='0.22*({flash})':eval=frame"
+        vf += f",drawbox=c=white@0.30:t=fill:enable='{flash}'"
     vf += f",fps={FPS},format=yuv420p[v]"
     canvas = os.path.join(WORK, "canvas.mp4")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-filter_complex", vf, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", canvas])
