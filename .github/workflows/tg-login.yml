@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency: { group: telegram, cancel-in-progress: false }
 jobs:
   login:
     runs-on: ubuntu-latest
