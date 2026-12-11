@@ -22,9 +22,33 @@ def vinfo(m):
     if not ((d.mime_type or "").startswith("video") or name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".webm"))): return None
     return {"name": name, "size": d.size, "caption": (m.message or "")[:200]}
 
-def matches(plan, name, ep):
+NOISE = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi|dubbed|dual audio|english|subbed|download|watch|official|chapter|part|the|a|an|of|and)\b", re.I)
+NOISE_Q = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi dubbed|hindi|dubbed|dual audio|download|watch online|official)\b", re.I)
+
+def clean_title(t):
+    t = re.sub(r"[\(\[\{<].*?[\)\]\}>]", " ", t or "")
+    t = NOISE_Q.sub(" ", t)
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", " ", t)).strip()
+
+def query_variants(plan, ep):
+    """original, then simplified: clean title+year, clean title, first 3 words (+year). Max 4 tries, deduped."""
+    yr = f" {plan['year']}" if plan.get("year") and plan["content_type"] == "movie" else ""
+    tag = f" {ep_tag(plan, ep)}" if ep is not None else ""
+    ct = clean_title(plan["title"]); w = ct.split()
+    cand = [plan["title"] + yr + tag, ct + yr + tag, ct + tag]
+    if len(w) > 3: cand.append(" ".join(w[:3]) + yr + tag)
+    out, seen = [], set()
+    for q in cand:
+        k = norm(q)
+        if k and k not in seen: seen.add(k); out.append(q.strip())
+    return out[:4]
+
+def matches(plan, name, ep, loose=False):
     n = norm(name)
-    if not all(t in n.split() or t in n for t in norm(plan["title"]).split()): return False
+    toks = norm(plan["title"]).split()
+    if loose:    # drop filler words (chapter/part/the/movie...) so "John Wick 3 Parabellum" still matches "...Chapter 3..."
+        toks = [t for t in norm(NOISE.sub(" ", clean_title(plan["title"]))).split()] or toks
+    if not all(t in n.split() or t in n for t in toks): return False
     if plan.get("year") and str(plan["year"]) not in n and plan["content_type"] == "movie": return False
     if ep is not None and ep_tag(plan, ep).lower() not in n.replace(" ", ""): return False
     return True
@@ -46,18 +70,19 @@ async def from_vault(c, vault, plan, ep, state):
             idx[key] = m.id; return m.id, key
     return None, key
 
-async def from_bot(c, vault, plan, ep, state):
-    if state["dms"] >= DM_MAX: log("B:cap"); return None
-    bot = await c.get_entity(BOT)
-    q = plan["title"] + (f" {plan['year']}" if plan.get("year") and plan["content_type"] == "movie" else "") + (f" {ep_tag(plan, ep)}" if ep is not None else "")
+async def ask_bot(c, bot, q, plan, ep, state, loose):
+    """One DM to the filter bot; returns best (line, url) candidate or None. Never logs the query."""
     last = await c.get_messages(bot, limit=1); base = last[0].id if last else 0
     await asyncio.sleep(random.uniform(5, 12))
     await flood(lambda: c.send_message(bot, q)); state["dms"] += 1; log("B:dm")
-    reply = None; end = time.time() + 90
+    reply = None; end = time.time() + 90; seen_at = None
     while time.time() < end and reply is None:
         await asyncio.sleep(5)
         async for m in c.iter_messages(bot, min_id=base, limit=10):
-            if not m.out and m.entities: reply = m; break
+            if m.out: continue
+            if m.entities: reply = m; break
+            seen_at = seen_at or time.time()          # bot answered without result links (e.g. "not found")
+        if reply is None and seen_at and time.time() - seen_at > 15: break
     if reply is None: log("B:noreply"); return None
     sg = add_surrogate(reply.message or ""); cands = []
     for e in reply.entities:
@@ -65,16 +90,29 @@ async def from_bot(c, vault, plan, ep, state):
             ls = sg.rfind("\n", 0, e.offset) + 1; le = sg.find("\n", e.offset); le = len(sg) if le < 0 else le
             line = del_surrogate(sg[ls:le])
             if BAD.search(line) or not QRE.search(line): continue
-            if not matches(plan, line, ep): continue
+            if not matches(plan, line, ep, loose): continue
             k, sz = rank(line)
             if sz and not (MIN <= sz <= MAX): continue
-            cands.append((k, line, e.url))
-    note(stage="fetch", bot_lines=len(cands))
+            cands.append((k, line, e.url, reply.id))
+    note(stage="fetch", bot_lines=len(cands), loose=loose)
     if not cands: log("B:c0"); return None
     cands.sort(key=lambda x: x[0], reverse=True)
-    _, line, url = cands[0]; note(stage="fetch", pick=line)
+    return cands[0]
+
+async def from_bot(c, vault, plan, ep, state):
+    if state["dms"] >= DM_MAX: log("B:cap"); return None
+    bot = await c.get_entity(BOT)
+    best = None
+    for i, q in enumerate(query_variants(plan, ep)):
+        if state["dms"] >= DM_MAX: log("B:cap"); break
+        if i: log(f"B:retry{i}"); await asyncio.sleep(random.uniform(25, 50))     # polite gap between tries
+        note(stage="fetch", query=q)                                               # encrypted report only
+        best = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
+        if best: break
+    if not best: return None
+    _, line, url, rid = best; note(stage="fetch", pick=line)
     payload = re.search(r"start=([\w-]+)", url).group(1)
-    base2 = reply.id
+    base2 = rid
     await asyncio.sleep(random.uniform(5, 12))
     await flood(lambda: c.send_message(bot, "/start " + payload)); log("B:st")
     end = time.time() + 120; msg = None
