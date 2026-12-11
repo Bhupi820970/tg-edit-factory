@@ -7,7 +7,8 @@ from telethon.errors import ChatForwardsRestrictedError
 from telethon.helpers import add_surrogate, del_surrogate
 
 BOT = os.environ.get("FILTER_BOT", "")          # bot username (secret)
-MIN, MAX_PREF, MAX = 300 * 1024 ** 2, 2 * 1024 ** 3, 4 * 1024 ** 3
+MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
+MAX_PREF, MAX = 2 * 1024 ** 3, 4 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
 BAD = re.compile(r"\b(cam|hdcam|hdts|ts|telesync|sample|trailer|screener|scr|480p|720p)\b", re.I)
 DM_MAX, JOIN_MAX = 25, 6
@@ -25,40 +26,69 @@ def vinfo(m):
 NOISE = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi|dubbed|dual audio|english|subbed|download|watch|official|chapter|part|the|a|an|of|and)\b", re.I)
 NOISE_Q = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi dubbed|hindi|dubbed|dual audio|download|watch online|official)\b", re.I)
 YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+EP_IN_TITLE_RE = re.compile(r"\bs0?\d+\s*(?:e|ep|episode)\s*0?\d+\b", re.I)
 
 def clean_title(t):
     t = re.sub(r"[\(\[\{<].*?[\)\]\}>]", " ", t or "")
     t = NOISE_Q.sub(" ", t)
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", " ", t)).strip()
 
+def _with_tag(base, tag):
+    if not tag: return base
+    if EP_IN_TITLE_RE.search(base): return base
+    return f"{base} {tag}".strip()
+
 def query_variants(plan, ep):
-    """Clean title first (no ':'/'-'), then without year, then core tokens without filler ('chapter'/'part'), then search_query / first 3 words. Max 5 tries."""
+    """Clean title first (never duplicating SxxExx), then sensible fallbacks. Max 5 tries."""
     yr = f" {plan['year']}" if plan.get("year") and plan["content_type"] == "movie" else ""
-    tag = f" {ep_tag(plan, ep)}" if ep is not None else ""
+    tag = ep_tag(plan, ep) if ep is not None else ""
     ct = clean_title(plan["title"])
-    core = re.sub(r"\s+", " ", NOISE.sub(" ", ct)).strip()
-    w = ct.split()
-    cand = [ct + yr + tag, ct + tag]
-    if core and norm(core) != norm(ct):
-        cand.append(core + yr + tag)
-        cand.append(core + tag)
-    for sq in (plan.get("search_queries") or []):
-        csq = clean_title(sq)
-        if csq: cand.append(csq + tag)
-    if len(w) > 3:
-        cand.append(" ".join(w[:3]) + yr + tag)
-    cand.append(plan["title"] + yr + tag)
+    base_ct = re.sub(r"\s+", " ", EP_IN_TITLE_RE.sub(" ", ct)).strip() or ct
+    core = re.sub(r"\s+", " ", NOISE.sub(" ", base_ct)).strip()
+    w = base_ct.split()
+    cand = []
+    if ep is not None:
+        s_num = int(plan.get("season") or 1); e_num = int(ep)
+        cand.append(f"{base_ct} {tag}")
+        cand.append(f"{base_ct} S{s_num}E{e_num:02d}")
+        for sq in (plan.get("search_queries") or []):
+            csq = clean_title(sq)
+            if csq: cand.append(_with_tag(csq, tag))
+        cand.append(f"{base_ct} Season {s_num} Episode {e_num}")
+        if core and norm(core) != norm(base_ct):
+            cand.append(f"{core} {tag}")
+    else:
+        cand.append(base_ct + yr)
+        cand.append(base_ct)
+        if core and norm(core) != norm(base_ct):
+            cand.append(core + yr)
+            cand.append(core)
+        for sq in (plan.get("search_queries") or []):
+            csq = clean_title(sq)
+            if csq: cand.append(csq)
+        if len(w) > 3:
+            cand.append(" ".join(w[:3]) + yr)
+        cand.append(plan["title"] + yr)
     out, seen = [], set()
     for q in cand:
         k = norm(q)
         if k and k not in seen: seen.add(k); out.append(q.strip())
     return out[:5]
 
+def ep_matches(plan, n, ep, loose=False):
+    s_num = int(plan.get("season") or 1); e_num = int(ep)
+    if re.search(rf"\bs0?{s_num}\s*(?:e|ep|episode)\s*0?{e_num}\b", n): return True
+    if re.search(rf"\bseason\s*0?{s_num}\b.*\b(?:e|ep|episode)\s*0?{e_num}\b", n): return True
+    if ep_tag(plan, ep).lower() in n.replace(" ", ""): return True
+    if loose and re.search(rf"\b(?:e|ep|episode)\s*0?{e_num}\b", n): return True
+    return False
+
 def matches(plan, name, ep, loose=False):
     n = norm(name)
-    toks = norm(plan["title"]).split()
+    base_title = re.sub(r"\s+", " ", EP_IN_TITLE_RE.sub(" ", clean_title(plan["title"]))).strip() or plan["title"]
+    toks = norm(base_title).split()
     if loose:    # drop filler words (chapter/part/the/movie...) so "John Wick 3 Parabellum" still matches "...Chapter 3..."
-        toks = [t for t in norm(NOISE.sub(" ", clean_title(plan["title"]))).split()] or toks
+        toks = [t for t in norm(NOISE.sub(" ", base_title)).split()] or toks
     if not all(t in n.split() or t in n for t in toks): return False
     if plan.get("year") and plan["content_type"] == "movie":
         y = int(plan["year"])
@@ -67,17 +97,18 @@ def matches(plan, name, ep, loose=False):
             if yrs and not any(abs(x - y) <= 1 for x in yrs): return False
         else:
             if str(y) not in n: return False
-    if ep is not None and ep_tag(plan, ep).lower() not in n.replace(" ", ""): return False
+    if ep is not None and not ep_matches(plan, n, ep, loose=loose): return False
     return True
 
 def rank(line, year=None):
-    res = 2160 if re.search(r"2160p|4k|uhd", line, re.I) else 1080
+    has_q = 1 if QRE.search(line) else 0
+    res = 2160 if re.search(r"2160p|4k|uhd", line, re.I) else (1080 if re.search(r"1080p", line, re.I) else 0)
     codec = 0 if re.search(r"\bav1\b", line, re.I) else 1
     m = re.search(r"(\d+(?:\.\d+)?)\s*(GB|MB)", line, re.I)
     sz = int(float(m.group(1)) * (1024 ** 3 if m.group(2).upper() == "GB" else 1024 ** 2)) if m else 0
     yr_hit = 1 if (year and str(year) in line) else 0
     pref_sz = 1 if (not sz or sz <= MAX_PREF) else 0
-    return (yr_hit, res, codec, pref_sz, sz), sz
+    return (has_q, yr_hit, res, codec, pref_sz, sz), sz
 
 def _result_links(m):
     """Extract (line, url) pairs from TextUrl entities or inline URL buttons carrying start= payloads."""
@@ -141,17 +172,20 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     if reply is None:
         log("B:notfound" if not_found_at else "B:noreply")
         return None
-    cands = []
+    min_sz = MIN_EP if ep is not None else MIN_MOVIE
+    cands, fallback = [], []
     for line, url in _result_links(reply):
-        if BAD.search(line) or not QRE.search(line): continue
+        if BAD.search(line): continue
         if not matches(plan, line, ep, loose): continue
         k, sz = rank(line, plan.get("year"))
-        if sz and not (MIN <= sz <= MAX): continue
-        cands.append((k, line, url, reply.id))
-    note(stage="fetch", bot_lines=len(cands), loose=loose)
-    if not cands: log("B:c0"); return None
-    cands.sort(key=lambda x: x[0], reverse=True)
-    return cands[0]
+        if sz and not (min_sz <= sz <= MAX): continue
+        if QRE.search(line): cands.append((k, line, url, reply.id))
+        else: fallback.append((k, line, url, reply.id))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
+    pool = cands or fallback
+    note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose)
+    if not pool: log("B:c0"); return None
+    pool.sort(key=lambda x: x[0], reverse=True)
+    return pool[0]
 
 async def from_bot(c, vault, plan, ep, state):
     if state["dms"] >= DM_MAX:
