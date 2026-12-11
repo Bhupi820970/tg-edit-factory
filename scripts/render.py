@@ -1,5 +1,5 @@
 """Render the daily vertical 4K short. Never crops the movie frame (fit + blurred background)."""
-import os, sys, re, json, math, glob, asyncio, random
+import os, sys, re, json, math, glob, asyncio, random, subprocess
 sys.path.insert(0, os.path.dirname(__file__))
 from common import log, note, run, norm, load_enc, save_enc, enc_bytes, dec_bytes, write_report, ROOT
 
@@ -99,6 +99,38 @@ def scene_words(clip):
         if os.path.exists(clip + ".wav"): os.remove(clip + ".wav")
         return []
 
+def crop_window(clip, focus="auto_face"):
+    """9:16 window at full height that contains EVERY detected face in the shot; None -> caller keeps no-crop."""
+    try:
+        import cv2
+        _, w, h = probe(clip)
+        cw = int(h * 9 / 16) // 2 * 2
+        if cw >= w: return None
+        dur = float(json.loads(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", clip]))["format"]["duration"])
+        casc = [cv2.CascadeClassifier(cv2.data.haarcascades + n) for n in ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml")]
+        boxes = []; frames = 0
+        for i in range(8):
+            t = dur * (i + 0.5) / 8
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", clip, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                 capture_output=True).stdout
+            if len(raw) < w * h: continue
+            import numpy as np
+            g = np.frombuffer(raw[:w * h], np.uint8).reshape(h, w); frames += 1
+            for c in casc:
+                for (x, y, bw, bh) in c.detectMultiScale(g, 1.1, 6, minSize=(h // 12, h // 12)):
+                    boxes.append((x, x + bw))
+        if frames < 4 or not boxes: return None            # detection failed -> no crop
+        lo = min(b[0] for b in boxes); hi = max(b[1] for b in boxes)
+        margin = int(cw * 0.08)
+        if hi - lo + 2 * margin > cw: return None           # faces can't all fit -> no crop
+        cx = {"left": lo + cw // 2 - margin, "right": hi - cw // 2 + margin}.get(focus, (lo + hi) // 2)
+        x = max(0, min(w - cw, cx - cw // 2))
+        x = max(min(x, lo - margin), hi + margin - cw); x = max(0, min(w - cw, x))
+        if lo < x or hi > x + cw: return None
+        return (cw, h, int(x), 0)
+    except Exception as e:
+        note(stage="crop_window", err=f"{type(e).__name__}: {str(e)[:200]}"); return None
+
 # ---------- beats ----------
 def beats_of(song):
     import librosa, numpy as np
@@ -108,9 +140,30 @@ def beats_of(song):
     return float(np.atleast_1d(tempo)[0]), [float(b) for b in bt], len(y) / sr
 
 # ---------- cutting ----------
+BARS = {}
+def bars(src):
+    """detect baked-in black letterbox bars (pure black rows) so they are not shown twice; content is never cut"""
+    if src in BARS: return BARS[src]
+    _, w, h = probe(src); best = None
+    try:
+        dur = float(json.loads(run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", src]))["format"]["duration"])
+        found = []
+        for f in (0.2, 0.4, 0.6, 0.8):
+            r = subprocess.run(["ffmpeg", "-ss", f"{dur * f:.1f}", "-i", src, "-t", "6", "-vf", "cropdetect=limit=16:round=2:reset=0", "-an", "-f", "null", "-"],
+                               capture_output=True, text=True, timeout=120).stderr
+            m = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r)
+            if m: found.append(tuple(int(x) for x in m[-1]))
+        if found:
+            ch = max(f[1] for f in found)                  # keep the TALLEST content seen (never cut real picture)
+            if ch < h - 16 and ch > h * 0.5:
+                best = f"crop={w}:{ch}:0:{(h - ch) // 2 // 2 * 2},"
+    except Exception as e:
+        note(stage="bars", err=type(e).__name__)
+    BARS[src] = best or ""; note(stage="bars", crop=BARS[src]); return BARS[src]
+
 def cut(src, start, dur, out, vol=1.0, extra=""):
     run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", src, "-t", f"{dur:.3f}",
-         "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"scale=1920:-2:flags=lanczos,setsar=1{extra},fps=60,format=yuv420p",
+         "-map", "0:v:0", "-map", "0:a:0?", "-vf", f"{bars(src)}scale=1920:-2:flags=lanczos,setsar=1{extra},fps=60,format=yuv420p",
          "-af", f"volume={vol},aresample=48000,aformat=channel_layouts=stereo",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-c:a", "aac", "-b:a", "256k", out])
 
@@ -212,7 +265,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
     # scenes
-    scenes = []; notes = []
+    scenes = []; notes = []; modes = []; zc = []
     for s in sorted(plan["scenes"], key=lambda s: s["order"]):
         k = key(s.get("episode"))
         if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
@@ -233,7 +286,7 @@ def build(srcs, song, plan, cat_entry, out_path):
         st, en = max(0, st - float(pad[0])), en + float(pad[-1])
         if en - st > 30: en = st + 30
         scenes.append((k, st, en, [(a, b, t) for a, b, t in L if a >= st - 0.1 and b <= en + 0.2]))
-        notes.append(s.get("bracket_note"))
+        notes.append(s.get("bracket_note")); modes.append((s.get("frame_mode"), s.get("crop_focus") or "auto_face"))
         note(stage="match", s1=sc1, s2=sc2, dur=round(en - st, 2))
     if not scenes: log("M:0"); raise RuntimeError("no scene matched")
     log(f"M:{len(scenes)}")
@@ -278,6 +331,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     segs = []; cap_events = []; words = []; tpos = 0.0; dlg_windows = []
     for i, (k, s, e, caps) in enumerate(scenes):
         p = os.path.join(WORK, f"s{i}.mp4"); cut(srcs[k], s, e - s, p, 1.0, grade); segs.append(p)
+        if modes[i][0] == "zoom_crop": zc.append((p, tpos, tpos + e - s, modes[i][1]))
         ws = scene_words(p)
         if ws: words.extend({"t0": tpos + a, "t1": tpos + b, "word": w} for a, b, w in ws)
         else:
@@ -296,7 +350,9 @@ def build(srcs, song, plan, cat_entry, out_path):
         tpos += d
     total = tpos
     tl = os.path.join(WORK, "timeline.mp4"); assemble(segs, tl); log("C:ok")
-    for s in segs: os.remove(s)
+    keep = {z[0] for z in zc}
+    for s in segs:
+        if s not in keep: os.remove(s)
     # --- stage A: 1080x1920 canvas
     fx = [b for b in tl_beats if mon_start <= b <= total]
     flash = "+".join(f"between(t,{b:.3f},{b + 0.07:.3f})" for b in fx[:80]) or "0"
@@ -317,6 +373,20 @@ def build(srcs, song, plan, cat_entry, out_path):
     canvas = os.path.join(WORK, "canvas.mp4")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-filter_complex", vf, "-map", "[v]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", canvas])
     log("A:ok")
+    for (clip, a, b, focus) in zc:          # face-safe zoom_crop: overlay a vertical crop over that window
+        win = crop_window(clip, focus)
+        if win is None:
+            log("Z:fb"); note(stage="zoom_crop", fallback=True)
+        else:
+            cw, ch, x, y = win
+            zp = os.path.join(WORK, "zc.mp4"); c2 = os.path.join(WORK, "canvas_z.mp4")
+            run(["ffmpeg", "-y", "-v", "error", "-i", clip, "-vf", f"crop={cw}:{ch}:{x}:{y},scale={W}:{H}:flags=lanczos,setsar=1,fps={FPS}",
+                 "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", zp])
+            run(["ffmpeg", "-y", "-v", "error", "-i", canvas, "-itsoffset", f"{a:.3f}", "-i", zp, "-filter_complex",
+                 f"[0:v][1:v]overlay=0:0:eof_action=pass:enable='between(t,{a:.3f},{b - 0.02:.3f})',format=yuv420p[v]",
+                 "-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", c2])
+            os.replace(c2, canvas); os.remove(zp); log("Z:ok"); note(stage="zoom_crop", win=win)
+        os.remove(clip)
     hook = (plan.get("caption") or {}).get("hook_text", "")
     hook_in_ass = True
     if "text_behind_head" in effects and hook:
@@ -360,7 +430,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:{float(plan.get("sharpen", 0.6)):.2f}:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p[vout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-i", song, "-i", canvas, "-filter_complex", af + ";" + vf2,
          "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
-         "-c:v", "libx264", "-preset", "medium", "-profile:v", "high", "-level", "5.2", "-crf", "17", "-maxrate", "26M", "-bufsize", "52M",
+         "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
          "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
     log("X:ok")
     os.remove(canvas); os.remove(tl)
