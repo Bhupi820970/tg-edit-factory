@@ -39,7 +39,7 @@ def normalize_v2(p):
     scenes, moments, montage = [], [], None
     for b in tl:
         if b["type"] == "dialogue_clip" and b.get("dialogue_start"):
-            scenes.append({"episode": ep(b.get("source_id")), "dialogue_start_text": b["dialogue_start"],
+            scenes.append({"block_order": b["order"], "episode": ep(b.get("source_id")), "dialogue_start_text": b["dialogue_start"],
                            "dialogue_end_text": b.get("dialogue_end") or b["dialogue_start"], "order": len(scenes) + 1,
                            "approx_time": b.get("approx_time"), "pad": b.get("pad_sec") or [0.35, 0.45],
                            "bracket_note": b.get("context_bracket_note"), "transition_out": b.get("transition_out"),
@@ -51,16 +51,22 @@ def normalize_v2(p):
             for c in b.get("overlay_voiceover_cues") or []:
                 moments.append({"episode": ep(c.get("source_id")), "timestamp_or_dialogue": c.get("approx_time") or c["dialogue_start"],
                                 "dialogue": c["dialogue_start"]})
+            for sl in b.get("shot_list") or []:
+                moments.append({"episode": ep(sl.get("source_id")), "timestamp_or_dialogue": sl["approx_time"]})
             ap = b.get("approx_time")
-            if ap:   # pull montage shots around this time (±window)
+            if ap and not b.get("shot_list"):   # pull montage shots around this time (±window)
                 hh, mm, ss = (int(x) for x in ap.split(":")); base = hh * 3600 + mm * 60 + ss
                 for k in range(-3, 5):
                     t = max(0, base + k * 9)
                     moments.append({"episode": ep((b.get("source_ids") or [None])[0]), "timestamp_or_dialogue": f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"})
     if not scenes: raise ValueError("v2 plan has no dialogue_clip")
     a = p["audio"]; ce = p.get("caption_engine") or {}; lay = p.get("layout") or {}; cg = p.get("color_grade") or {}
-    fx = {"zoom_in_beat": "zoom_on_beat", "flash_on_kick": "beat_flash"}
-    effects = ["color_lut"] + [fx[e] for e in (montage or {}).get("effects", []) if e in fx]
+    fx = {"zoom_in_beat": "zoom_on_beat", "flash_on_kick": "beat_flash", "camera_shake": "zoom_on_beat", "zoom_shake": "zoom_on_beat",
+          "velocity_ramp": "speed_ramp", "speed_ramp": "speed_ramp", "light_leaks": "light_leaks"}
+    effects = ["color_lut"] + sorted({fx[e] for e in (montage or {}).get("effects", []) if e in fx})
+    hw = ce.get("highlight_words") or []
+    hcol = {k.upper(): v for k, v in hw.items()} if isinstance(hw, dict) else {}
+    hlist = list(hw.keys()) if isinstance(hw, dict) else list(hw)
     sea = next((s.get("season") for s in p["sources"] if s.get("season") is not None), None)
     return {
         "v": 2, "job_id": p["job_id"], "history_key": p["history_key"],
@@ -68,20 +74,21 @@ def normalize_v2(p):
         "content_type": ct, "title": p["title"], "year": p.get("year"), "season": sea,
         "episodes": sorted({s["episode"] for s in p["sources"] if s.get("episode") is not None}) if ct == "series" else [],
         "scenes": scenes,
-        "flashback": {"moments": moments, "style": "fast_cuts" if (montage or {}).get("cut_on_beats", True) else "desaturated",
+        "flashback": {"present": montage is not None, "block_order": (montage or {}).get("order"), "moments": moments, "style": "fast_cuts" if (montage or {}).get("cut_on_beats", True) else "desaturated",
                       "start_at": "beat_drop", "duration_sec": (montage or {}).get("duration_sec"),
                       "title_cards": (montage or {}).get("title_cards") or [], "voiceover": True},
         "song": {"catalog_id": a["song_id"], "name": a.get("song_name"), "start_sec": a.get("song_start_sec"), "beat_drop_sec": None},
         "audio": {"dialogue_db": a.get("dialogue_vol_db") if a.get("dialogue_vol_db") is not None else -18,
-                  "montage_db": a.get("montage_vol_db") if a.get("montage_vol_db") is not None else -3},
-        "caption": {"style": ce.get("style") or "cinematic_keyword_glow", "highlight_words": ce.get("highlight_words") or [],
+                  "montage_db": a.get("montage_vol_db") if a.get("montage_vol_db") is not None else -3,
+                  "drop_order": a.get("beat_drop_sync_block_order")},
+        "caption": {"style": ce.get("style") or "cinematic_keyword_glow", "highlight_words": hlist, "highlight_colors": hcol, 
                     "hook_text": lay.get("pov_header_text") or "", "hook_sec": lay.get("pov_header_duration_sec") or 3.2},
         "effects": effects, "grade": GRADES.get(cg.get("lut_preset") or "natural_clean"),
         "sharpen": cg.get("sharpen_strength") if cg.get("sharpen_strength") is not None else 0.6,
-        "frame_mode": lay.get("frame_mode") or "full_9x16",
-        "top_hook": {"text": lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",
-                     "duration": lay.get("top_hook_duration_sec") or "full_video"} if lay.get("top_hook_text") else None,
-        "publish_meta": p.get("publish_meta"), "background": lay.get("background") or "blur",
+        "frame_mode": "zoom_crop" if (lay.get("frame_mode") in (None, "fullscreen", "zoom_crop")) else "landscape",
+        "top_hook": {"text": lay.get("top_bar_text") or lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",
+                     "duration": lay.get("top_hook_duration_sec") or "full_video"} if (lay.get("top_bar_text") or lay.get("top_hook_text")) else None,
+        "publish_meta": p.get("publish_meta"), "background": lay.get("background") or "black",
     }
 
 def validate(plan):

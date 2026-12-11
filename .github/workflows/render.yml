@@ -24,7 +24,15 @@ jobs:
         with:
           python-version: "3.11"
       - run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg >/dev/null && ffmpeg -hide_banner -filters 2>/dev/null | grep -q " ass " && echo "FF:ok"
-      - run: pip install -q telethon pynacl jsonschema rapidfuzz librosa soundfile pysubs2 faster-whisper pillow numpy "opencv-python-headless<5"
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.cache/torch/hub/checkpoints
+            ~/.cache/huggingface
+          key: models-htdemucs-whisper-v1
+      - run: |
+          pip install -q --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1" "torchaudio==2.5.1"
+          pip install -q "numpy<2" "demucs==4.0.1" "scipy==1.17.1" telethon pynacl jsonschema rapidfuzz librosa soundfile pysubs2 "faster-whisper==1.2.1" pillow "opencv-python-headless==4.11.0.86"
       - name: Render
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}

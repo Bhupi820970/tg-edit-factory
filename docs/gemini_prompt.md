@@ -1,44 +1,225 @@
-# Gemini app ke liye daily prompt (v2, copy-paste)
+# Gemini guide v3 — daily plan (copy-paste prompt + exact JSON format)
 
+## Kya karna hai (simple words mein)
+Tum ek short "movie edit" ka plan banate ho. **Structure poora tumhare haath mein hai** — system sirf plan follow karta hai:
+- Kitne dialogue clips (1, 2, 3 ya zyada — chain karke 40–60 sec ka dialogue bhi chalega), kis order mein, kitne lambe.
+- Montage chahiye ya nahi (0 ya 1 beat_montage), kahan aaye (shuru, beech, aakhir mein), aur music ka HARD drop kis block pe aaye.
+- Music dialogue ke neeche automatically dabb jaata hai; montage pe upar aata hai.
+- Frame: `fullscreen` (YT short style, poora 9:16, face-tracked, speaker ka face beech mein, optional safed top bar) ya
+  `landscape` (poora 16:9 width, beech mein, upar safed hook box jo video ko touch kare, captions video ke andar).
+- Captions: word-by-word, SAARE UPPERCASE, safed + kaala outline; sirf tumhare chune hue KEY words rang mein.
+Safety limits (system inhe cross nahi karega): **har dialogue clip max 30 sec**, **poori video max 90 sec** (usse zyada ho to baad ke blocks hat jaate hain).
+File Google Drive folder "EditPlans" mein `plan_YYYY-MM-DD.json` naam se, sirf EK valid JSON (koi extra text nahi).
+
+## Tumhe kya decide karna hai (aur kaise)
+| Cheez | Field | Rule |
+|---|---|---|
+| Frame | `layout.frame_mode` | `fullscreen` (9:16 face-tracked) ya `landscape` (poora 16:9 width, beech mein, upar/neeche kaala). Har video ke liye tum chuno; poori video mein ek hi. |
+| Top bar / hook | `layout.top_bar_text` | Chhota quote/hook (≤ 60 char, emoji ok). Safed box + kaala bold text, poori video mein: fullscreen mein sabse upar, landscape mein video ke upar touch karta hua. Nahi chahiye to null. |
+| Dialogue clips | `timeline[].dialogue_start / dialogue_end` | **EXACT subtitle wording** (word-for-word jaise .srt mein hai, paraphrase NAHI). start = pehli line, end = aakhri line, end hamesha start ke baad. |
+| Clip length | — | Tum decide karo (chhota hook ya lamba scene). Safety cap: clip ≤ 30 sec, total video ≤ 90 sec. |
+| Time hint | `approx_time` `"HH:MM:SS"` | Har dialogue_clip aur voiceover cue mein ZAROOR (±4 min mein dhundta hai). Sahi nahi pata to bhi best guess do. |
+| Key words | `caption_engine.highlight_words` | Object: `{"WORD":"colour"}`. Colours: red, green, gold, cyan, blue, orange, pink, purple (ya `#RRGGBB`). 4–8 words, sirf emotional/power words. |
+| Song | `audio.song_id` + `audio.song_name` + `audio.song_start_sec` | Neeche wali list se. Drop us jagah aaye jahan montage shuru hota hai (`beat_drop_sync_block_order` = jis block ke START pe drop aana chahiye, usually montage ka order). |
+| Montage (optional) | `beat_montage.shot_list` | Chahiye to 6–10 shots: `{"source_id","approx_time"}` (alag-alag visual moments). `duration_sec` tum chuno. Nahi chahiye to beat_montage block hi mat daalo. |
+| Effects | `beat_montage.effects` | Chuno: `zoom_in_beat`, `camera_shake`, `flash_on_kick`, `speed_ramp`, `light_leaks`. |
+| Voiceover | `beat_montage.overlay_voiceover_cues` | 0–2 chhoti lines (exact subtitle, 1 line) + `approx_time`. Montage ke upar awaaz + caption. |
+| Grade | `color_grade.lut_preset` | `icy_blue_dark`, `dark_teal_gold`, `anime_vibrant_sharp`, `muted_minimal`, `hdr_gaming`, `natural_clean` (dark, moody, high contrast ke liye pehle do). `sharpen_strength` 0.6–1.5. |
+| Publish | `publish_meta` | `title`, `description`, `hashtags[]`, `credits` (Telegram caption, max 1024 char). |
+| Repeat lock | `history_key` | Unique naam (title + scenes). Purana scene kabhi repeat mat karo. |
+
+Dhyan do: system har clip ko subtitle se dhundta hai, phir **whisper + vocal isolation se awaaz verify** karta hai.
+Match na mile to wo block fail hota hai (filler nahi lagta). Isliye exact wording + sahi approx_time zaroori hai.
+Trending / famous scenes chuno taaki log hook ho.
+
+## Owner: Gemini se kya maangna hai (3 steps)
+1. Gemini mein naya chat kholo. Neeche wala **Prompt (copy-paste)** + is file ki **SONG LIST** paste karo.
+2. Uske baad ek line mein batao aaj ka topic, jaise: `Aaj ka plan: Interstellar, docking scene, fullscreen, 2 dialogue clips + montage` ya
+   `landscape mode, sirf dialogue (montage nahi), 45 sec`. Gemini structure khud decide karega agar tum kuch na bolo.
+3. Gemini jo JSON de use Drive folder "EditPlans" mein `plan_YYYY-MM-DD.json` naam se save karo (sirf JSON, extra text nahi).
+Tip: exact dialogue lines ke liye movie ki `.srt` Gemini ko upload kar do (warna wording galat ho sakti hai aur block fail hoga).
+
+## Prompt (copy-paste)
 ```
-Tum mere YouTube Shorts editor ho. Roz EK plan banao (movie / series / anime / cartoon / game_trailer) aur use Google Drive
-folder "EditPlans" mein file naam plan_YYYY-MM-DD.json se save karo. File mein SIRF EK valid JSON ho, koi extra text nahi.
+Tum mere YouTube Shorts movie-edit planner ho. Roz EK plan banao aur Google Drive folder "EditPlans" mein plan_YYYY-MM-DD.json
+naam se save karo. File mein SIRF EK valid JSON ho (neeche ka schema/example follow karo), koi extra text nahi.
+Rules: Structure tum decide karo: kitne dialogue_clip (EXACT subtitle wording + approx_time, har clip <=30 sec), montage chahiye ya nahi
+(shot_list approx_time ke saath, effects, optional voiceover cue), music drop kis block pe (audio.beat_drop_sync_block_order). Total video <=90 sec.
+layout.frame_mode tum chuno: "fullscreen" ya "landscape". layout.top_bar_text = chhota quote. caption_engine.highlight_words = {"WORD":"colour"}.
+audio.song_id/song_name/song_start_sec SIRF neeche ki list se. Famous/trending scene chuno, purana repeat mat karo (history_key unique).
+```
 
-Rules:
-- audio.song_id + audio.song_name dono do (id list se). caption_engine.highlight_words = jo words highlight karne hain.
-- beat_montage pe approx_time do = montage shots kahan se lene hain (±1 min).
-- Har enum field mein sirf EK value chuno (neeche options diye hain).
-- Total video 30-60 sec: dialogue_clip blocks + ek beat_montage (duration_sec).
-- dialogue_start / dialogue_end = EXACT English subtitle wording (word-for-word jaise .srt mein likha hai, paraphrase NAHI).
-  dialogue_start = clip ki pehli line, dialogue_end = clip ki aakhri line (end hamesha start ke baad).
-- Har dialogue_clip MAX 12 sec ka ho (start line se end line tak). Lamba scene ho to do blocks bana do.
-- Har dialogue_clip aur har overlay_voiceover_cue mein approx_time "HH:MM:SS" ZAROOR do (system ±4 min mein dhundta hai,
-  start+end dono match + whisper se audio verify karta hai; match na mile to block fail hota hai, filler nahi lagta).
-- overlay_voiceover_cues: dialogue_start = EXACT subtitle line (chhoti, 1 line) + approx_time; ye montage ke upar voice + caption aayega.
-- Series/anime/cartoon: sources mein season + episode zaroor do; har block mein source_id.
-- history_key = title + scenes ka unique naam (repeat lock). Kabhi purana scene repeat mat karo.
-- audio.song_id SIRF neeche wali song list se. beat_drop_sync_block_order = jis block ke start pe drop aaye (usually beat_montage).
-- Trending / famous content chuno taaki log hook ho.
+## Exact JSON schema (fields)
+Required top-level: `job_id`, `history_key`, `content_type` (movie|series|anime|cartoon|game_trailer), `title`, `sources[]`, `audio`, `timeline[]`.
+Optional: `year`, `layout`, `color_grade`, `caption_engine`, `publish_meta`, `export`.
+- `sources[]`: `{id, search_query, season|null, episode|null}` (series/anime mein season+episode zaroori)
+- `layout`: `frame_mode` fullscreen|landscape (tum chuno), `top_bar_text` string|null, `top_hook_style` white_box_above_video (default)|clean_white_on_black,
+  `background` black (default)|blur (sirf landscape mein dikhta hai)
+- `color_grade`: `lut_preset`, `sharpen_strength`, `upscale_4k`
+- `audio`: `song_id`, `song_name`, `song_start_sec`, `dialogue_vol_db` (-18), `montage_vol_db` (-3), `beat_drop_sync_block_order`
+- `caption_engine`: `style`, `highlight_words` (object word->colour; purana array format bhi chalta hai, tab sab gold)
+- `timeline[]` dialogue_clip: `order`, `type`, `source_id`, `dialogue_start`, `dialogue_end`, `approx_time`, `pad_sec [before,after]`, `transition_out`
+  (hard_cut|white_flash|halftone_flash|crt_glitch|whip_pan|zoom_blur), `push_in` (default true)
+- `timeline[]` beat_montage: `order`, `type`, `source_ids`, `duration_sec`, `cut_on_beats`, `effects[]`, `shot_list[]`, `overlay_voiceover_cues[]`, `title_cards[]`
+- `publish_meta`: `title, description, hashtags[], credits`
 
-Options:
-content_type: movie | series | anime | cartoon | game_trailer
-layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | vignette_rounded | zoom_crop
-  (default no-crop 16:9 box. zoom_crop = moderate 4:5 box (kabhi full 9:16 nahi), face-tracked, har face pura andar +12% jagah;
-   faces fit na ho to wahi box rehta hai aur andar ka shot 1:1 / full 16:9 tak wide ho jata hai. Poori video ek hi frame/box.
-   zoom_crop SIRF epic single-character / close-up heavy scenes ke liye. layout.background: blur | black (default blur).)
-color_grade.lut_preset: anime_vibrant_sharp | dark_teal_gold | icy_blue_dark | muted_minimal | hdr_gaming | natural_clean
-layout.top_hook_text: short hook (emoji allowed, max ~60 chars) — video box ke theek upar, usse touch karta hua box;
-  layout.top_hook_style: white_box_above_video (DEFAULT: white box + bold black text) | clean_white_on_black;
-  layout.top_hook_duration_sec: "full_video" ya seconds
-publish_meta: {title, description, hashtags[], credits} (Telegram caption ban jayega, max 1024 chars)
-caption_engine.style: multicolor_glow_pill | minimal_white_center | one_word_stroke | cinematic_keyword_glow | neon_title_cards
-caption_engine.font: Montserrat-Black | Cinzel-Bold | Inter-Bold
-transition_out: hard_cut | white_flash | halftone_flash | crt_glitch | whip_pan | zoom_blur
-beat_montage.effects: zoom_in_beat | camera_shake | flash_on_kick | velocity_ramp
-special_overlay: null | stopwatch_timer
+## Poora example (copy karke badlo)
+```json
+{
+ "job_id": "2026-12-11_interstellar_refstyle",
+ "history_key": "interstellar_gentle_love_refstyle_02",
+ "content_type": "movie",
+ "title": "Interstellar",
+ "year": 2014,
+ "layout": {
+  "frame_mode": "fullscreen",
+  "top_bar_text": "Love Is The One Thing That Transcends Time",
+  "top_hook_style": "white_box_above_video",
+  "background": "black"
+ },
+ "color_grade": {
+  "lut_preset": "dark_teal_gold",
+  "sharpen_strength": 1.2,
+  "upscale_4k": true
+ },
+ "sources": [
+  {
+   "id": "src_1",
+   "search_query": "Interstellar 2014 1080p",
+   "season": null,
+   "episode": null
+  }
+ ],
+ "audio": {
+  "song_id": "m05",
+  "song_name": "Montagem Dune",
+  "song_start_sec": 74.7,
+  "dialogue_vol_db": -18,
+  "montage_vol_db": -3,
+  "beat_drop_sync_block_order": 3
+ },
+ "caption_engine": {
+  "style": "cinematic_keyword_glow",
+  "highlight_words": {
+   "GENTLE": "red",
+   "DYING": "red",
+   "LIGHT": "gold",
+   "LOVE": "red",
+   "OBSERVABLE": "green",
+   "MEAN": "cyan",
+   "SOMETHING": "cyan"
+  }
+ },
+ "timeline": [
+  {
+   "order": 1,
+   "type": "dialogue_clip",
+   "source_id": "src_1",
+   "dialogue_start": "Do not go gentle into that good night",
+   "dialogue_end": "Rage, rage against the dying of the light",
+   "pad_sec": [
+    0.2,
+    0.35
+   ],
+   "transition_out": "hard_cut",
+   "approx_time": "00:50:10",
+   "push_in": true
+  },
+  {
+   "order": 2,
+   "type": "dialogue_clip",
+   "source_id": "src_1",
+   "dialogue_start": "Love isn't something we invented",
+   "dialogue_end": "It has to mean something",
+   "pad_sec": [
+    0.2,
+    0.35
+   ],
+   "transition_out": "white_flash",
+   "approx_time": "01:47:30"
+  },
+  {
+   "order": 3,
+   "type": "beat_montage",
+   "source_ids": [
+    "src_1"
+   ],
+   "duration_sec": 12,
+   "cut_on_beats": true,
+   "effects": [
+    "zoom_in_beat",
+    "camera_shake",
+    "flash_on_kick",
+    "speed_ramp",
+    "light_leaks"
+   ],
+   "shot_list": [
+    {
+     "source_id": "src_1",
+     "approx_time": "02:04:40"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "02:05:10"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "02:05:40"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "02:06:10"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "02:06:40"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "01:40:20"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "00:50:00"
+    },
+    {
+     "source_id": "src_1",
+     "approx_time": "00:30:30"
+    }
+   ],
+   "overlay_voiceover_cues": [
+    {
+     "source_id": "src_1",
+     "dialogue_start": "No time for caution",
+     "approx_time": "02:05:40"
+    }
+   ],
+   "title_cards": []
+  }
+ ],
+ "export": {
+  "resolution": "2160x3840",
+  "fps": 60,
+  "bitrate": "35M"
+ },
+ "publish_meta": {
+  "title": "Do not go gentle. 🚀 #interstellar #shorts",
+  "description": "Interstellar (2014) edit.",
+  "hashtags": [
+   "#interstellar",
+   "#cinema",
+   "#movieedit",
+   "#shorts"
+  ],
+  "credits": {
+   "source_title": "Interstellar (2014)",
+   "song_credit": "Montagem Dune"
+  }
+ }
+}
+```
 
-SONG LIST (Music_Vault) — song_id | name | mood | bpm | duration | suggested song_start_sec | beat_drop_sec
-
+## SONG LIST (Music_Vault) — song_id | name | mood | bpm | duration | suggested song_start_sec | beat_drop_sec
 m01 | Montagem Elder (Super Slowed) | dark | 108 | 112s | start 54.9 | drop 68.92
 m02 | Luz Roja (Slowed) | dark | 112 | 123s | start 54.7 | drop 68.71
 m03 | Velas Negras (Slowed) | dark | 152 | 105s | start 4.2 | drop 18.25
@@ -72,115 +253,7 @@ m30 | Øneheart & Reidenshi - Snowfall (Slowed) | motivation | 78 | 151s | start
 m31 | gibran alcocer - Idea 10 (Slowed) | motivation | 144 | 159s | start 58.0 | drop 72.01
 m32 | X-COOL! (Ultra Slowed) | anime_aura | 92 | 148s | start 0 | drop 7.94
 
-Rules: audio.song_id SIRF is list se (jaise m19). song_name bhi likh do. Drop us block ke start pe lagega jo beat_drop_sync_block_order me ho.
-
-Example (format bilkul aisa hi):
-{
-  "job_id": "interstellar-2026-12-11",
-  "history_key": "interstellar-2014|sky-speech|love-speech",
-  "content_type": "movie",
-  "title": "Interstellar",
-  "year": 2014,
-  "layout": {
-    "frame_mode": "full_9x16",
-    "pov_header_text": "This speech still hits hard",
-    "pov_header_duration_sec": 3
-  },
-  "color_grade": {
-    "lut_preset": "dark_teal_gold",
-    "sharpen_strength": 0.6,
-    "upscale_4k": true
-  },
-  "sources": [
-    {
-      "id": "s1",
-      "search_query": "Interstellar 2014",
-      "season": null,
-      "episode": null
-    }
-  ],
-  "audio": {
-    "song_id": "m05",
-    "song_start_sec": null,
-    "dialogue_vol_db": -18,
-    "montage_vol_db": -3,
-    "beat_drop_sync_block_order": 3
-  },
-  "caption_engine": {
-    "style": "cinematic_keyword_glow",
-    "font": "Montserrat-Black",
-    "allow_curved_emphasis": false,
-    "censor_profanity": true,
-    "speaker_colors": []
-  },
-  "timeline": [
-    {
-      "type": "dialogue_clip",
-      "order": 1,
-      "source_id": "s1",
-      "dialogue_start": "We used to look up at the sky and wonder at our place in the stars",
-      "dialogue_end": "now we just look down and worry about our place in the dirt",
-      "approx_time": "00:22:00",
-      "pad_sec": [
-        0.3,
-        0.5
-      ],
-      "context_bracket_note": "(COOPER TO DONALD)",
-      "special_overlay": null,
-      "transition_out": "white_flash"
-    },
-    {
-      "type": "dialogue_clip",
-      "order": 2,
-      "source_id": "s1",
-      "dialogue_start": "Love is the one thing we're capable of perceiving that transcends dimensions of time and space",
-      "dialogue_end": "even if we can't understand it yet",
-      "approx_time": "01:44:00",
-      "pad_sec": [
-        0.3,
-        0.6
-      ],
-      "context_bracket_note": null,
-      "special_overlay": null,
-      "transition_out": "hard_cut"
-    },
-    {
-      "type": "beat_montage",
-      "order": 3,
-      "source_ids": [
-        "s1"
-      ],
-      "duration_sec": 14,
-      "cut_on_beats": true,
-      "effects": [
-        "zoom_in_beat",
-        "flash_on_kick"
-      ],
-      "overlay_voiceover_cues": [
-        {
-          "source_id": "s1",
-          "dialogue_start": "No time for caution",
-          "approx_time": "02:15:00"
-        },
-        {
-          "source_id": "s1",
-          "dialogue_start": "It's not possible. No, it's necessary",
-          "approx_time": "02:16:00"
-        },
-        {
-          "source_id": "s1",
-          "dialogue_start": "Do not go gentle into that good night",
-          "approx_time": "00:32:00"
-        }
-      ],
-      "title_cards": []
-    }
-  ]
-}
-```
-
-## Userbot kya karta hai (sab ek jagah)
-Roz 11:00 IST pe GitHub "intake" Drive se naya plan padhta hai. Telegram userbot (spare account) pehle private channel
-Raw_Media_Vault mein movie/episode dhundta hai; na mile to AUTO FILTER BOT ko naam bhejta hai, best 1080p (≤2 GB) file ka link
-kholta hai, file vault mein forward karta hai (ya download+upload), phir "render" start karta hai.
-Final 4K video Telegram channel **Final_4K_Outputs** mein aata hai. Plan na mile to Telegram Saved Messages mein note aata hai.
+## Userbot kya karta hai
+Roz 11:00 IST pe GitHub "intake" Drive se naya plan padhta hai. Telegram userbot (spare account) Raw_Media_Vault mein movie dhundta hai;
+na mile to AUTO FILTER BOT se best 1080p file leta hai, vault mein forward karta hai, phir "render" chalta hai.
+Final 4K video channel **Final_4K_Outputs** mein aata hai. Plan na mile to Telegram Saved Messages mein note aata hai.

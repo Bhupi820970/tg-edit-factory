@@ -12,14 +12,12 @@ YUNET = os.path.join(ROOT, "models", "face_detection_yunet_2023mar.onnx")
 QA = {"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}}
 
 # ---------------- layout ----------------
-def layout_for(mode):
+def layout_for(mode, aspect=16 / 9, bar=0):
+    """fullscreen (zoom_crop): whole 2160x3840 canvas is video. landscape: full-width 16:9, centred vertically."""
     if mode == "zoom_crop":
-        bw, bh = 1800, 2250                       # 4:5 box
-    else:
-        bw, bh = 2040, 1148                       # 16:9 box (no crop)
-    bx = (CW - bw) // 2
-    by = int(CH * 0.46 - bh / 2) // 2 * 2
-    return {"bw": bw, "bh": bh, "bx": bx, "by": by}
+        return {"bw": CW, "bh": CH - bar, "bx": 0, "by": bar, "full": True, "bar": bar}
+    bh = int(round(CW / aspect / 2)) * 2
+    return {"bw": CW, "bh": bh, "bx": 0, "by": (CH - bh) // 4 * 2, "full": False, "bar": 0}
 
 # ---------------- audio / whisper ----------------
 def pcm(src, start, dur, sr=16000, ch=1, af=None):
@@ -30,13 +28,59 @@ def pcm(src, start, dur, sr=16000, ch=1, af=None):
     return a.reshape(-1, ch) if ch > 1 else a
 
 _M = {}
+class W(str):
+    raw = ""
 def words_of(arr, model="small.en"):
     from faster_whisper import WhisperModel
     if model not in _M:
         _M[model] = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
     segs, _ = _M[model].transcribe(arr, word_timestamps=True, vad_filter=True, beam_size=3, language="en",
                                    condition_on_previous_text=False, vad_parameters={"min_silence_duration_ms": 300})
-    return [(float(w.start), float(w.end), norm(w.word)) for s in segs for w in (s.words or []) if norm(w.word)]
+    out = []
+    for s_ in segs:
+        for w in (s_.words or []):
+            n_ = norm(w.word)
+            if n_:
+                x = W(n_); x.raw = w.word.strip(); out.append((float(w.start), float(w.end), x))
+    return out
+
+# ---------------- demucs vocal isolation (htdemucs, CPU) ----------------
+_DM = None
+def vocals(src, start, dur):
+    """mono 16 kHz vocals stem of src[start:start+dur]; falls back to raw audio (flag in QA) if demucs is unavailable"""
+    global _DM
+    try:
+        import torch
+        from demucs.pretrained import get_model
+        from demucs.apply import apply_model
+        from scipy.signal import resample_poly
+        if _DM is None:
+            _DM = get_model("htdemucs"); _DM.eval(); torch.set_num_threads(os.cpu_count() or 2)
+        a = pcm(src, start, dur, 44100, 2)
+        if len(a) < 44100 // 2: return pcm(src, start, dur)
+        with torch.no_grad():
+            o = apply_model(_DM, torch.from_numpy(np.ascontiguousarray(a.T))[None], split=True, overlap=0.1, device="cpu", num_workers=0, progress=False)
+        v = o[0, _DM.sources.index("vocals")].mean(0).numpy()
+        QA["demucs"] = QA.get("demucs", 0) + 1
+        return resample_poly(v, 160, 441).astype(np.float32)
+    except Exception as e:
+        note(stage="demucs", err=f"{type(e).__name__}: {str(e)[:160]}"); QA["demucs_fail"] = QA.get("demucs_fail", 0) + 1
+        return pcm(src, start, dur)
+
+_VW = {}
+def vwords(src, a, b, step=50, ctx=5):
+    """absolute-time words from demucs vocals over [a,b], cached in 50 s chunks (+5 s context each side)"""
+    a = max(0.0, a); out = []
+    c0 = int(a // step)
+    c1 = int(b // step)
+    for c in range(c0, c1 + 1):
+        key_ = (src, c)
+        if key_ not in _VW:
+            s0 = max(0.0, c * step - ctx)
+            ws = words_of(vocals(src, s0, step + 2 * ctx))
+            _VW[key_] = [(s0 + x, s0 + y, w) for x, y, w in ws if c * step <= s0 + x < (c + 1) * step]
+        out += _VW[key_]
+    return [w for w in out if a - 1 <= w[0] <= b + 1]
 
 def toks(s):
     return [t for t in norm(s).split() if t]
@@ -73,8 +117,73 @@ def sub_cands(L, text, ap, win=240):
             if sc >= 80 and sc > out.get(key, 0): out[key] = sc
     return [(sc, a, b) for (a, b), sc in out.items()]
 
+def closest_lines(L, text, ap, n=3, win=240):
+    from rapidfuzz import fuzz
+    c = norm(text); sc = []
+    for i, (a, b, t) in enumerate(L):
+        if ap is not None and not (ap - win <= a <= ap + win): continue
+        x = fuzz.partial_ratio(c, norm(t)) if len(norm(t)) >= len(c) else fuzz.ratio(c, norm(t))
+        sc.append((round(x), round(a, 1), t[:90]))
+    return sorted(sc, reverse=True)[:n]
+
+def sub_caption(L, a1, b2):
+    caption = []
+    for x in L[a1:b2 + 1]:
+        caption += [w for w in re.sub(r"^\s*-\s*|\s-\s", " ", x[2]).split() if norm(w)]
+    return caption
+
+def cue_times(L, a1, b2, st):
+    """subtitle-cue timing (words spread evenly inside each cue) relative to clip start"""
+    out = []
+    for a, b, t in L[a1:b2 + 1]:
+        ww = [w for w in re.sub(r"^\s*-\s*|\s-\s", " ", t).split() if norm(w)]
+        step = max(0.05, (b - a) / max(1, len(ww)))
+        out += [(a - st + q * step, a - st + (q + 1) * step, w) for q, w in enumerate(ww)]
+    return out
+
+def seq_scores(exp, ws, lo, hi):
+    """per start index: (ratio, first, last) of the in-order fuzzy match of exp tokens beginning at ws[j]"""
+    from rapidfuzz import fuzz
+    res = []
+    for j in range(lo, hi):
+        k, got, first, lastm = j, 0, None, None
+        for e in exp:
+            for q in range(k, min(len(ws), k + 3)):
+                if fuzz.ratio(e, ws[q][2]) >= 80:
+                    got += 1; first = q if first is None else first; lastm = q; k = q + 1; break
+        if first == j: res.append((got / max(1, len(exp)), j, lastm))
+    return res
+
+def transcript_match(src, start_txt, end_txt, ap, pad, cap):
+    """fallback 3: demucs vocals transcript of the +-window (progressive 1/2/4 min) -> find start/end text (>=80)"""
+    es, ee = toks(start_txt), toks(end_txt or start_txt)
+    for r in (60, 120, 240):
+        if ap is None: return None
+        ws = vwords(src, ap - r, ap + r)
+        best = None
+        for rs, i0, _ in seq_scores(es, ws, 0, len(ws)):
+            if rs < 0.8: continue
+            hi = max([q for q in range(i0, len(ws)) if ws[q][0] <= ws[i0][0] + cap + 1] or [i0]) + 1
+            if end_txt:
+                ends = [e for e in seq_scores(ee, ws, i0, hi) if e[0] >= 0.8 and e[2] is not None and e[2] >= i0]
+                if not ends: continue
+                re_, _, j1 = max(ends, key=lambda e: (e[0], e[2]))
+            else:
+                re_, j1 = rs, seq_scores(es, ws, i0, i0 + 1)[0][2]
+            cand = (rs + re_, -abs(ws[i0][0] - ap), i0, j1)
+            if best is None or cand > best: best = cand
+        if best:
+            _, _, i0, j1 = best
+            st = ws[i0][0] - float(pad[0]); en = ws[j1][1] + float(pad[-1])
+            if en - st > cap: en = st + cap
+            seg = [(a - st, b - st, w) for a, b, w in ws[i0:j1 + 1]]
+            return {"st": st, "en": en, "ws": seg, "caption": [w[2].raw for w in seg], "heard": " ".join(w[2] for w in seg)[:300],
+                    "verified": True, "method": "vocals_transcript", "radius": r, "matched": ""}
+    return None
+
 def match_block(src, L, start_txt, end_txt, ap, pad, cap):
-    """returns dict(st, en, words_clip, caption_tokens, verified, ...) or None. never pads with filler."""
+    """verified -> subtitle match + whisper-on-demucs-vocals check. else unverified subtitle-only (both >=95),
+    else vocals-transcript search. never pads with filler."""
     S = sub_cands(L, start_txt, ap); E = sub_cands(L, end_txt, ap) if end_txt else S
     pairs = []
     for s1, a1, b1 in S:
@@ -84,30 +193,39 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             dist = abs(L[a1][0] - ap) if ap is not None else 0
             pairs.append((-(s1 + s2), dist, a1, b1, a2, b2, s1, s2))
     pairs.sort()
-    tried = []
-    for p, (pa, pb) in [(p, w) for p in pairs[:4] for w in ((2.0, 2.0), (0.8, 1.0))]:
+    tried = []; unv = None
+    es, ee = toks(start_txt), toks(end_txt or start_txt)
+    for p in pairs[:3]:
         _, _, a1, b1, a2, b2, s1, s2 = p
-        t0, t1 = max(0.0, L[a1][0] - pa), L[b2][1] + pb
-        arr = pcm(src, t0, t1 - t0)
-        ws = words_of(arr)
-        es, ee = toks(start_txt), toks(end_txt or start_txt)
-        rs, i0, _ = find_seq(es, ws)
-        if end_txt:
-            re_, _, j1 = find_seq(ee, ws, last=True, lo=i0 or 0) if i0 is not None else (0, None, None)
-        else:
-            re_, j1 = rs, find_seq(es, ws)[2]
-        ok = rs >= 0.6 and re_ >= 0.6 and i0 is not None and j1 is not None and j1 >= i0
-        tried.append({"s1": s1, "s2": s2, "t": round(L[a1][0], 1), "wv_s": round(rs, 2), "wv_e": round(re_, 2)})
-        if not ok: continue
-        st = t0 + ws[i0][0] - float(pad[0]); en = t0 + ws[j1][1] + float(pad[-1])
-        if en - st > cap: en = st + cap
-        caption = []
-        for x in L[a1:b2 + 1]:
-            caption += [w for w in re.sub(r"^\s*-\s*|\s-\s", " ", x[2]).split() if norm(w)]
-        heard = " ".join(w[2] for w in ws if t0 + w[0] >= st - 0.05 and t0 + w[1] <= en + 0.05)
-        return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": caption,
-                "tried": tried, "verified": True, "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": heard[:300]}
-    return {"verified": False, "tried": tried, "npairs": len(pairs)}
+        for pa, pb in ((2.0, 2.0), (0.8, 1.0)):
+            t0, t1 = max(0.0, L[a1][0] - pa), L[b2][1] + pb
+            ws = words_of(vocals(src, t0, t1 - t0))
+            rs, i0, _ = find_seq(es, ws)
+            if end_txt:
+                re_, _, j1 = find_seq(ee, ws, last=True, lo=i0 or 0) if i0 is not None else (0, None, None)
+            else:
+                re_, j1 = rs, find_seq(es, ws)[2]
+            tried.append({"s1": round(s1), "s2": round(s2), "t": round(L[a1][0], 1), "wv_s": round(rs, 2), "wv_e": round(re_, 2)})
+            ok = rs >= 0.6 and re_ >= 0.6 and i0 is not None and j1 is not None and j1 >= i0
+            if ok:
+                st = t0 + ws[i0][0] - float(pad[0]); en = t0 + ws[j1][1] + float(pad[-1])
+                if en - st > cap: en = st + cap
+                heard = " ".join(w[2] for w in ws if t0 + w[0] >= st - 0.05 and t0 + w[1] <= en + 0.05)
+                return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
+                        "tried": tried, "verified": True, "method": "subtitle+vocals", "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": heard[:300]}
+            if unv is None and s1 >= 95 and s2 >= 95:
+                st = L[a1][0] - float(pad[0]); en = L[b2][1] + float(pad[-1])
+                if en - st > cap: en = st + cap
+                unv = {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
+                       "cues": cue_times(L, a1, b2, st), "verified": False, "unverified": True, "method": "subtitle_only",
+                       "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": " ".join(w[2] for w in ws)[:300]}
+    if unv is not None:
+        unv["tried"] = tried; return unv
+    tm = transcript_match(src, start_txt, end_txt, ap, pad, cap)
+    extra = {"tried": tried, "closest_start": closest_lines(L, start_txt, ap), "closest_end": closest_lines(L, end_txt, ap) if end_txt else None}
+    if tm:
+        tm.update(extra); return tm
+    return {"verified": False, "npairs": len(pairs), **extra}
 
 def align(caption, ws, dur):
     """subtitle words get whisper times (forced-alignment style), gaps interpolated."""
@@ -140,7 +258,7 @@ def sync_check(src, st, d, caps):
     """independent second whisper pass (base.en, padded window) -> median |caption start - spoken start| in ms"""
     try:
         pre = min(1.5, st)
-        ws = [(a - pre, b - pre, w) for a, b, w in words_of(pcm(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
+        ws = [(a - pre, b - pre, w) for a, b, w in words_of(vocals(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
         a = [norm(w) for _, _, w in caps]; b = [w[2] for w in ws]
         sm = difflib.SequenceMatcher(None, a, b, autojunk=False); d = []
         for blk in sm.get_matching_blocks():
@@ -188,48 +306,137 @@ def analyse(src, start, dur, rect):
     shots = [(c, cuts[k + 1] if k + 1 < len(cuts) else dur) for k, c in enumerate(cuts)]
     return shots, samples
 
-def window(faces, cw, ch, mode, focus, box_aspect):
-    """moderate crop window (x, w) at full content height that keeps every face (+ears/hair) with >=12% margin."""
-    if mode != "zoom_crop": return 0, cw, "full"
-    if not faces:
-        w = min(cw, int(ch * box_aspect)) // 2 * 2
-        x = {"left": 0, "right": cw - w}.get(focus, (cw - w) // 2); return x, w, "noface"
-    lo = min(f[0] - 0.25 * f[2] for f in faces); hi = max(f[0] + 1.25 * f[2] for f in faces)
-    for asp in (box_aspect, 0.9, 1.0, 1.15, 1.3, 1.5, 99):
-        w = min(cw, int(ch * asp)) // 2 * 2
-        m = 0.12 * w
-        if hi - lo + 2 * m <= w or w >= cw:
-            c = (lo + hi) / 2
-            if focus == "left": c = lo - m + w / 2
-            elif focus == "right": c = hi + m - w / 2
-            x = int(min(max(c - w / 2, 0), cw - w)) // 2 * 2
-            return x, w, ("4:5" if asp == box_aspect else f"{asp:.2f}" if w < cw else "full")
-    return 0, cw, "full"
+def track_x(samples, a, b, sc, cws, W=CW):
+    """smoothed left-edge keyframes [(t_rel, x_left)] (scaled px) following the main face; headroom handled by full height"""
+    pts = []
+    for t, ff in samples:
+        if not (a <= t < b): continue
+        if ff:
+            lo = min(f[0] - 0.2 * f[2] for f in ff) * sc; hi = max(f[0] + 1.2 * f[2] for f in ff) * sc
+            if hi - lo + 0.1 * W <= W: c = (lo + hi) / 2
+            else:
+                big = max(ff, key=lambda f: f[2] * f[3]); c = (big[0] + big[2] / 2) * sc
+            pts.append([t - a, c])
+        else: pts.append([t - a, None])
+    known = [p_[1] for p_ in pts if p_[1] is not None]
+    if not known: return [(0.0, (cws - W) / 2)], False
+    last = None
+    for p_ in pts:
+        if p_[1] is not None: last = p_[1]
+        elif last is not None: p_[1] = last
+    nxt = None
+    for p_ in reversed(pts):
+        if p_[1] is not None: nxt = p_[1]
+        else: p_[1] = nxt
+    c = np.array([p_[1] for p_ in pts], float)
+    k = 5; pad = np.pad(c, (k // 2, k // 2), mode="edge"); c = np.array([np.median(pad[i:i + k]) for i in range(len(c))])
+    sm = c.copy()
+    for i in range(1, len(sm)): sm[i] = 0.55 * sm[i - 1] + 0.45 * c[i]
+    held = sm[0]; out = []
+    for i, v in enumerate(sm):
+        if abs(v - held) > 0.04 * W: held = v
+        step = 0.30 * W * 0.2
+        prev = out[-1] if out else held
+        out.append(prev + max(-step, min(step, held - prev)))
+    kf = [(pts[i][0], float(min(max(out[i] - W / 2, 0), cws - W))) for i in range(len(out))]
+    kf = kf[::2] + ([kf[-1]] if (len(kf) - 1) % 2 else [])
+    return kf, True
 
-def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag):
-    """render one source span into the fixed box (bw x bh); per shot window; blur fill inside the box only."""
-    bw, bh = L["bw"], L["bh"]; asp = bw / bh
+def x_expr(kf):
+    if len(kf) == 1: return f"{kf[0][1]:.1f}"
+    e = f"{kf[0][1]:.1f}"
+    for (t0, x0), (t1, x1) in zip(kf, kf[1:]):
+        if t1 - t0 < 1e-3 or abs(x1 - x0) < 0.5: continue
+        e += f"+({x1 - x0:.1f})*clip((t-{t0:.2f})/{t1 - t0:.2f},0,1)"
+    return e
+
+def x_at(kf, t):
+    if t <= kf[0][0]: return kf[0][1]
+    for (t0, x0), (t1, x1) in zip(kf, kf[1:]):
+        if t0 <= t <= t1: return x0 + (x1 - x0) * (t - t0) / max(1e-3, t1 - t0)
+    return kf[-1][1]
+
+def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag, push=False, ramp=False):
+    """one source span -> full box video. fullscreen: face-tracked 9:16 fill (no bands). landscape: full 16:9 width."""
+    bw, bh = L["bw"], L["bh"]
     rect = content_rect(src, start, dur, sw, sh); cw, ch, cx, cy = rect
     shots, samples = analyse(src, start, dur, rect)
     parts, info = [], []
     for k, (a, b) in enumerate(shots):
-        fs = [f for t, ff in samples if a <= t < b for f in ff]
-        x, w, kind = window(fs, cw, ch, mode, focus, asp)
-        sc = min(bw / w, bh / ch); fw_, fh_ = w * sc, ch * sc; ox, oy = (bw - fw_) / 2, (bh - fh_) / 2
-        viol = sum(1 for f in fs if f[0] - 0.05 * f[2] < x or f[0] + 1.05 * f[2] > x + w)
-        info.append({"t0": a, "t1": b, "x": x, "w": w, "kind": kind, "faces": len(fs), "cut_faces": viol,
-                     "map": (x, sc, ox, oy), "samples": [(t, ff) for t, ff in samples if a <= t < b]})
         p = os.path.join(WORK, f"{tag}_{k}.mp4"); parts.append(p)
-        vf = (f"crop={cw}:{ch}:{cx}:{cy},crop={w}:{ch}:{x}:0,setsar=1,split[a][b];"
-              f"[a]scale={bw // 4}:{bh // 4}:force_original_aspect_ratio=increase,crop={bw // 4}:{bh // 4},boxblur=12:2,eq=brightness=-0.10,scale={bw}:{bh}[bg];"
-              f"[b]scale={int(fw_) // 2 * 2}:{int(fh_) // 2 * 2}:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2{grade},"
-              f"unsharp=5:5:{sharp:.2f}:5:5:0.0,fps={FPS},format=yuv420p")
-        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start + a:.3f}", "-i", src, "-t", f"{b - a:.3f}", "-filter_complex", vf,
+        sm = [(t, ff) for t, ff in samples if a <= t < b]
+        D = max(0.4, b - a)
+        post = ""
+        if push: post += f"scale=w='trunc(iw*(1+0.05*t/{D:.2f})/2)*2':h='trunc(ih*(1+0.05*t/{D:.2f})/2)*2':eval=frame,crop={bw}:{bh},"
+        if ramp: post += f"setpts='{D:.3f}*pow(T/{D:.3f},0.6)/TB',"
+        if mode == "zoom_crop":
+            sc = bh / ch; cws = cw * sc
+            kf, tracked = track_x(samples, a, b, sc, cws)
+            xe = x_expr(kf)
+            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale=-2:{bh}:flags=bicubic,crop={bw}:{bh}:x='{xe}':y=0:exact=1,setsar=1{grade},"
+                  f"unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+            fs = []; cut_n = 0; mapped = []
+            for t, ff in sm:
+                xl = x_at(kf, t - a); bf = []
+                for f in ff:
+                    x0 = f[0] * sc - xl; bf.append((x0, f[1] * sc, f[2] * sc, f[3] * sc))
+                    if x0 < 0 or x0 + f[2] * sc > bw: cut_n += 1
+                mapped.append((t, bf))
+            nf = sum(len(ff) for _, ff in sm)
+            info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "fullscreen_tracked" if tracked else "fullscreen_center", "faces": nf,
+                         "cut_faces": cut_n, "map": (0, 1.0, 0, 0), "samples": mapped})
+        else:
+            sc = bw / cw
+            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
+                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+            mapped = [(t, [(f[0] * sc, f[1] * sc, f[2] * sc, f[3] * sc) for f in ff]) for t, ff in sm]
+            info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "landscape", "faces": sum(len(ff) for _, ff in sm), "cut_faces": 0,
+                         "map": (0, 1.0, 0, 0), "samples": mapped})
+        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start + a:.3f}", "-i", src, "-t", f"{b - a:.3f}", "-vf", vf,
              "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out if len(shots) == 1 else p])
     if len(shots) > 1:
         R.assemble(parts, out)
         for p in parts: os.remove(p)
     return info
+
+COLORS = {"red": (255, 59, 92), "green": (34, 197, 94), "gold": (250, 204, 21), "yellow": (250, 204, 21), "cyan": (34, 211, 238),
+          "blue": (56, 189, 248), "orange": (255, 140, 0), "pink": (255, 105, 180), "purple": (168, 85, 247), "white": (255, 255, 255)}
+def _rgb(c):
+    c = (c or "gold").strip().lower()
+    if c in COLORS: return COLORS[c]
+    m = re.fullmatch(r"#?([0-9a-f]{6})", c)
+    return tuple(int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4)) if m else COLORS["gold"]
+
+def _recolor(path, cap):
+    """white base words with black outline; ONLY Gemini's highlight_words get bright colours (uppercase everywhere)"""
+    hl = {norm(w): _rgb((cap.get("highlight_colors") or {}).get(w.upper(), "gold" if not (cap.get("highlight_colors") or {}) else "gold"))
+          for w in cap.get("highlight_words", [])}
+    txt = open(path).read()
+    def fix(m):
+        fs, w = int(m.group(1)), m.group(3)
+        k = norm(w)
+        if k in hl:
+            r, g, b = hl[k]; return f"{{\\fs{min(62, max(fs, 50))}\\1c&H00{b:02X}{g:02X}{r:02X}&}}{w}"
+        return f"{{\\fs{40}\\1c&H00FFFFFF&}}{w}"
+    txt = re.sub(r"\{\\fs(\d+)\\1c&H([0-9A-Fa-f]{8})&\}([^\s\\{]+)", fix, txt)
+    txt = re.sub(r"^(Style: [^,]+,[^,]+,\d+,[^,]+,[^,]+,[^,]+,[^,]+,)0,", r"\g<1>-1,", txt, flags=re.M)
+    open(path, "w").write(txt)
+
+def _center_place(tw, th, lay, faces, locked=None):
+    """captions centred horizontally inside the plate (picture area), vertical slot chosen to avoid faces"""
+    import dialogue_caps as D
+    px, py, pw, ph = (int(lay[k]) for k in ("plate_x", "plate_y", "plate_w", "plate_h"))
+    tw = min(tw, pw - 20)
+    keep = [D._person_box(f) for f in faces]
+    cands = ([locked["cy"]] if locked and locked.get("cy") is not None else []) + [py + ph * q for q in (0.5, 0.2, 0.8, 0.0, 1.0)]
+    best = None
+    for cy in cands:
+        box = (int(px + (pw - tw) / 2), int(min(max(cy - th / 2, py), py + ph - th)), int(tw), int(th))
+        hb = D._hit_box(box)
+        ov = sum(D._overlap(hb, k) for k in keep) + 2 * sum(D._overlap(hb, tuple(f)) for f in faces)
+        if best is None or ov < best[0]: best = (ov, box)
+        if ov == 0: break
+    return best[1], "center"
 
 # ---------------- main build ----------------
 def build(srcs, song, plan, cat_entry, out_path):
@@ -237,9 +444,9 @@ def build(srcs, song, plan, cat_entry, out_path):
     audio = plan.get("audio") or {}
     dlg_db = float(audio.get("dialogue_db", -18)); mon_db = float(audio.get("montage_db", -3))
     effects = set(plan.get("effects") or [])
-    mode = plan.get("frame_mode") if plan.get("frame_mode") == "zoom_crop" else "letterbox"
-    L = layout_for(mode); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
-    QA["layout"] = {"mode": mode, "box": [bx, by, bw, bh]}
+    mode = "zoom_crop" if plan.get("frame_mode") == "zoom_crop" else "letterbox"
+    L = layout_for(mode)
+    QA["layout"] = {"mode": "fullscreen" if mode == "zoom_crop" else "landscape"}
     infos, subs = {}, {}
     for k, p in srcs.items():
         info, w, h = R.probe(p)
@@ -257,31 +464,70 @@ def build(srcs, song, plan, cat_entry, out_path):
     for s in sorted(plan["scenes"], key=lambda s: s["order"]):
         k = key(s.get("episode")); Ls = subs_of(k)
         ap = R.ts(s["approx_time"]) if s.get("approx_time") else None
-        cap = float(s.get("max_clip_sec") or 15)
+        cap = float(s.get("max_clip_sec") or 30)
         m = match_block(srcs[k], Ls, s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
         q = {"order": s["order"], "expected": (s["dialogue_start_text"] + " ... " + (s.get("dialogue_end_text") or ""))[:200],
-             "verified": m["verified"], "tried": m.get("tried")}
-        if not m["verified"]:
-            q["result"] = "FAILED_NO_MATCH"; QA["blocks"].append(q); log("M:x"); continue
-        q.update({"matched": m["matched"], "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
+             "tried": m.get("tried")}
+        if not (m["verified"] or m.get("unverified")):
+            q.update({"status": "FAILED", "closest_start": m.get("closest_start"), "closest_end": m.get("closest_end")})
+            QA["blocks"].append(q); log("M:x"); continue
+        q.update({"status": "unverified" if m.get("unverified") else "verified", "method": m.get("method"), "matched": m["matched"],
+                  "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
+        if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
         QA["blocks"].append(q)
-        clips.append((k, s, m))
+        clips.append((k, s, m, q))
+    log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
+    clips = [(k, s, m) for k, s, m, _q in clips]
+    qb = {b["order"]: b for b in QA["blocks"]}
     log(f"M:{len(clips)}")
     if not clips: raise RuntimeError("no block verified")
-    # ---- music + montage grid
-    S = sum(m["en"] - m["st"] for _, _, m in clips)
+    th = plan.get("top_hook"); hook_png = None; hh = 0
+    if th and th.get("text"):
+        import top_hook
+        hook_png, _hx, _hy, hh = top_hook.make_box(th["text"], th.get("style") or "white_box_above_video", 0, 0, CW, os.path.join(WORK, "tophook.png"), gap=0, y_abs=0)
+    k0, _s0, m0 = clips[0]
+    r0 = content_rect(srcs[k0], m0["st"], 6, infos[k0][1], infos[k0][2])
+    L = layout_for(mode, r0[0] / r0[1], bar=hh if mode == "zoom_crop" else 0); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
+    QA["layout"].update({"box": [bx, by, bw, bh]})
+    # ---- timeline plan: Gemini decides order/number of dialogue clips and whether there is a montage
+    MAX_TOTAL = 90.0
     fb = plan.get("flashback") or {}
-    Mdur = float(fb.get("duration_sec") or 10)
-    total = S + Mdur
+    has_mon = bool(fb) and fb.get("present", True) and fb.get("duration_sec") is not None
+    Mdur = float(fb.get("duration_sec") or 10) if has_mon else 0.0
+    items = [(c[1].get("block_order", c[1]["order"]), "d", i) for i, c in enumerate(clips)]
+    if has_mon: items.append((fb.get("block_order") or 10 ** 6, "m", None))
+    items.sort(key=lambda x: (x[0], x[1]))
+    plan_items = []; t_ = 0.0
+    for ordv, kind, idx in items:
+        if kind == "d":
+            dur = clips[idx][2]["en"] - clips[idx][2]["st"]
+            if t_ + dur > MAX_TOTAL: QA.setdefault("dropped_over_cap", []).append(ordv); continue
+        else:
+            dur = min(Mdur, MAX_TOTAL - t_)
+            if dur < 1.0: continue
+        plan_items.append((kind, ordv, t_, dur, idx)); t_ += dur
+    total = t_
     tempo, beats, song_len = R.beats_of(song)
     song_p = plan.get("song") or {}
     drop = float(song_p.get("beat_drop_sec") if song_p.get("beat_drop_sec") is not None else (cat_entry.get("beat_drop_sec") or 0))
-    offset = drop - S if fb.get("start_at") == "beat_drop" or song_p.get("start_sec") is None else float(song_p["start_sec"])
-    note(stage="music", drop=drop, offset=round(offset, 2), tempo=round(tempo, 1))
-    tl_beats = [b - offset for b in beats if S - 0.01 <= b - offset <= total]
-    grid = tl_beats[::1 if tempo < 100 else 2] if len(tl_beats) > 2 else [S + i for i in range(int(Mdur) + 1)]
-    if not grid or grid[0] > S + 0.3: grid = [S] + grid
-    grid = [g for g in grid if g < total - 0.35] + [total]
+    drop_o = (plan.get("audio") or {}).get("drop_order")
+    ref = next((it for it in plan_items if drop_o is not None and it[1] == drop_o), None) or next((it for it in plan_items if it[0] == "m"), None)
+    if ref is not None: offset = drop - ref[2]
+    else: offset = float(song_p.get("start_sec") or 0)
+    note(stage="music", drop=drop, offset=round(offset, 2), tempo=round(tempo, 1), drop_at=None if ref is None else round(ref[2], 2))
+    all_beats = [b - offset for b in beats]
+    mon_it = next((it for it in plan_items if it[0] == "m"), None)
+    mon_start = mon_it[2] if mon_it else total; mon_end = mon_it[2] + mon_it[3] if mon_it else total
+    tl_beats = [b for b in all_beats if mon_start - 0.01 <= b <= mon_end]
+    grid = []
+    if mon_it:
+        grid = tl_beats[::1 if tempo < 100 else 2] if len(tl_beats) > 2 else [mon_start + i for i in range(int(mon_it[3]) + 1)]
+        if not grid or grid[0] > mon_start + 0.3: grid = [mon_start] + grid
+        grid = [g for g in grid if g < mon_end - 0.35] + [mon_end]
+        g2 = []
+        for g0, g1 in zip(grid, grid[1:]):          # shots ~0.4-1 s: split long beat gaps
+            n_ = max(1, int(round((g1 - g0) / 0.75))); g2 += [g0 + (g1 - g0) * q / n_ for q in range(n_)]
+        grid = g2 + [grid[-1]]
     # ---- render dialogue boxes + captions + audio stems
     segs, words, shots_tl, faces_tl, dlg_windows, flashes = [], [], [], [], [], []
     dlg = np.zeros((int(total * SR) + SR, 2), np.float32)
@@ -302,54 +548,61 @@ def build(srcs, song, plan, cat_entry, out_path):
             x, sc, ox, oy = sh_["map"]
             for t, ff in sh_["samples"]:
                 faces_tl.append((t0 + t, [((bx + ox + (f[0] - x) * sc) / 2, (by + oy + f[1] * sc) / 2, f[2] * sc / 2, f[3] * sc / 2) for f in ff]))
-    for i, (k, s, m) in enumerate(clips):
-        d = m["en"] - m["st"]; p = os.path.join(WORK, f"d{i}.mp4")
-        md = "zoom_crop" if (s.get("frame_mode") or plan.get("frame_mode")) == "zoom_crop" else "letterbox"
-        info = box_segment(srcs[k], m["st"], d, infos[k][1], infos[k][2], md, s.get("crop_focus") or "auto_face", L, grade, sharp, p, f"d{i}")
-        segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
-        QA["faces"][f"block{s['order']}"] = [{"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info]
-        caps, n_interp = align(m["caption"], m["ws"], d)
-        med, nm = sync_check(srcs[k], m["st"], d, caps)
-        QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps)})
-        hl = {norm(x) for x in (plan.get("caption") or {}).get("highlight_words", [])}
-        words += [{"t0": tpos + a, "t1": tpos + b, "word": (w.upper() if norm(w) in hl else w)} for a, b, w in caps]
-        put_audio(srcs[k], m["st"], d, tpos)
-        dlg_windows.append((tpos, tpos + d, 1.0))
-        if s.get("transition_out") == "white_flash": flashes.append(tpos + d - 0.06)
-        tpos += d
-    mon_start = tpos
-    # ---- montage
     moments = []
     for mm in (fb.get("moments") or []):
         if mm.get("dialogue"): continue
         t = R.ts(mm["timestamp_or_dialogue"])
         if t is not None: moments.append((key(mm.get("episode")), t))
-    if not moments: moments = [(k, m["st"]) for k, _, m in clips]
-    for j in range(len(grid) - 1):
-        d = grid[j + 1] - grid[j]
-        if d < 0.2: continue
-        k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
-        p = os.path.join(WORK, f"m{j}.mp4")
-        info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}")
-        segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
-        QA["faces"].setdefault("montage", []).extend({"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info)
-        tpos += d
+    if not moments: moments = [(c[0], c[2]["st"]) for c in clips]
+    for kind, ordv, t0_, dur_, idx in plan_items:
+        if kind == "d":
+            i = idx; k, s, m = clips[i]
+            if m["en"] - m["st"] > dur_ + 0.01: m["en"] = m["st"] + dur_
+            d = m["en"] - m["st"]; p = os.path.join(WORK, f"d{i}.mp4")
+            info = box_segment(srcs[k], m["st"], d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"d{i}", push=s.get("push_in") is not False)
+            segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
+            QA["faces"][f"block{s['order']}"] = [{"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info]
+            caps, n_interp = align(m["caption"], m["ws"], d)
+            tsrc = "vocals"
+            if m.get("unverified") and (not caps or n_interp / max(1, len(m["caption"])) > 0.4):
+                caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]; tsrc = "subtitle_cues"
+            qb[s["order"]]["caption_timing"] = tsrc
+            med, nm = sync_check(srcs[k], m["st"], d, caps)
+            QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc})
+            words += [{"t0": tpos + a, "t1": tpos + b, "word": w.upper()} for a, b, w in caps]
+            put_audio(srcs[k], m["st"], d, tpos)
+            dlg_windows.append((tpos, tpos + d, 1.0))
+            if s.get("transition_out") == "white_flash": flashes.append(tpos + d - 0.06)
+            tpos += d
+        else:
+            for j in range(len(grid) - 1):
+                d = grid[j + 1] - grid[j]
+                if d < 0.2: continue
+                k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
+                p = os.path.join(WORK, f"m{j}.mp4")
+                info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=("speed_ramp" in effects and j % 3 == 1 and d >= 0.45))
+                segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
+                QA["faces"].setdefault("montage", []).extend({"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info)
+                tpos += d
     total = tpos
     # ---- voiceover cues over the montage
     cue_q = []
-    for c in [mm for mm in (fb.get("moments") or []) if mm.get("dialogue")]:
+    for c in [mm for mm in (fb.get("moments") or []) if mm.get("dialogue") and mon_it]:
         k = key(c.get("episode")); Ls = subs_of(k)
         ap = R.ts(c.get("timestamp_or_dialogue") or "") if c.get("timestamp_or_dialogue") else None
         m = match_block(srcs[k], Ls, c["dialogue"], None, ap, [0.08, 0.15], 6)
-        q = {"cue": c["dialogue"][:80], "verified": m["verified"], "tried": m.get("tried")}
-        if m["verified"]:
+        q = {"cue": c["dialogue"][:80], "tried": m.get("tried"), "status": "verified" if m["verified"] else ("unverified" if m.get("unverified") else "FAILED"),
+             "method": m.get("method"), "closest_start": m.get("closest_start")}
+        if m["verified"] or m.get("unverified"):
             d = m["en"] - m["st"]
             at = min(max(mon_start + 0.5, (tl_beats[1] if len(tl_beats) > 1 else mon_start + 1.0)), max(mon_start, total - d - 0.3))
             put_audio(srcs[k], m["st"], d, at)
-            caps, _ = align(m["caption"], m["ws"], d)
+            caps, ni = align(m["caption"], m["ws"], d)
+            if m.get("unverified") and (not caps or ni / max(1, len(m["caption"])) > 0.4):
+                caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]
             words += [{"t0": at + a, "t1": at + b, "word": w.upper()} for a, b, w in caps]
             dlg_windows.append((at, at + d, 0.6)); q.update({"heard": m["heard"], "at": round(at, 2)})
-            log("VO:ok")
+            log("VO:ok" if m["verified"] else "VO:u")
         else:
             log("VO:x")
         cue_q.append(q)
@@ -398,7 +651,9 @@ def build(srcs, song, plan, cat_entry, out_path):
     mix.astype(np.float32).tofile(wav)
     # ---- captions (Skywalker look) in the lower part of the box / just below it, never over faces
     ass = os.path.join(WORK, "caps.ass"); sky = False
-    lay = {"plate_x": bx // 2, "plate_y": (by + int(bh * 0.70)) // 2, "plate_w": bw // 2, "plate_h": (int(bh * 0.30) + 300) // 2}
+    if L["full"]: pt, pb = int(CH * 0.54), int(CH * 0.70)      # ~55-65 % height, inside the picture
+    else: pt, pb = by + int(bh * 0.64), by + bh                  # lower third of the video area
+    lay = {"plate_x": 0, "plate_y": pt // 2, "plate_w": bw // 2, "plate_h": (pb - pt) // 2}
     def faces_at(tt):
         best = min(faces_tl, key=lambda z: abs(z[0] - tt), default=(0, []))
         return best[1] if abs(best[0] - tt) < 0.5 else []
@@ -409,25 +664,27 @@ def build(srcs, song, plan, cat_entry, out_path):
         from pathlib import Path
         import caption_rotation as CRot
         sty = CRot.STYLES.get((plan.get("caption") or {}).get("sky_style") or "P07") or CRot.STYLES["P07"]
+        DC.place = _center_place
         rr = DC.build(words, total, lay, faces_at=faces_at, out_ass=Path(ass), shots=shots_tl, style=sty)
         sky = bool(rr); log("CAP:sky" if sky else "CAP:none")
-        if sky:   # readable size on the 4K canvas (same look, bigger)
+        if sky:
+            _recolor(ass, plan.get("caption") or {})
+        if sky:   # readable size on the 4K canvas (Skywalker look at 0.8x size)
             txt = open(ass).read()
-            txt = re.sub(r"\\fs(\d+)", lambda m_: "\\fs" + str(round(int(m_.group(1)) * 1.7)), txt)
-            txt = re.sub(r"^(Style: [^,]+,[^,]+,)(\d+)", lambda m_: m_.group(1) + str(round(int(m_.group(2)) * 1.7)), txt, flags=re.M)
+            txt = re.sub(r"\\fs(\d+)", lambda m_: "\\fs" + str(round(int(m_.group(1)) * 0.8)), txt)
+            txt = re.sub(r"^(Style: [^,]+,[^,]+,)(\d+)", lambda m_: m_.group(1) + str(round(int(m_.group(2)) * 0.8)), txt, flags=re.M)
             open(ass, "w").write(txt)
     except Exception as e:
         note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
     if not sky:
         R.make_ass([(w["t0"], w["t1"], w["word"]) for w in words], "", [], "glow", bh, ass, False); log("CAP:fb")
-    # ---- hook box touching the top of the video box
-    th = plan.get("top_hook"); hook_in = []; hook_f = ""
-    if th and th.get("text"):
-        import top_hook
-        png, hx, hy, hh = top_hook.make_box(th["text"], th.get("style") or "white_box_above_video", bx, by, bw, os.path.join(WORK, "tophook.png"))
-        dd = th.get("duration"); en = "" if dd in (None, "full_video") else f":enable='lte(t,{float(dd):.2f})'"
-        hook_in = ["-loop", "1", "-i", png]; hook_f = f"[c2][2:v]overlay={hx}:{hy}{en}:shortest=1[c3];"
-        QA["layout"]["hook"] = [hx, hy, bw, hh, "gap_px", by - (hy + hh)]; log("TH:ok")
+    # ---- hook: white bar at the very top of the canvas (fullscreen) / box touching the top of the video (landscape)
+    hook_in = []; hook_f = ""
+    if hook_png:
+        hy = 0 if L["full"] else by - hh
+        hook_in = ["-loop", "1", "-i", hook_png]; hook_f = f"[c2][2:v]overlay=0:{hy}:shortest=1[c3];"
+        QA["layout"]["hook"] = [0, hy, CW, hh, "gap_to_video_px", 0]; log("TH:ok")
+    wm_out = "c3"
     # ---- box effects (content only): punch zoom + shake + flash on montage beats; bg/hook stay still
     fx = [b for b in tl_beats if mon_start + 0.05 <= b <= total][:60]
     zen = "+".join(f"between(t,{b:.3f},{b + 0.16:.3f})" for b in fx) or "0"
@@ -437,11 +694,17 @@ def build(srcs, song, plan, cat_entry, out_path):
         boxfx = (f"[0:v]split=3[v0][v1][v2];[v1]scale={zw}:{zh}[vz];[v0][vz]overlay=x='-{(zw - bw) // 2}+14*sin(90*t)':y='-{(zh - bh) // 2}+10*cos(77*t)':enable='{zen}'[bx0];")
     else:
         boxfx = "[0:v]split=2[bx0][v2];"
-    boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
+    if "light_leaks" in effects and fx:
+        li = 2 + len(hook_in) // 4
+        hook_in += ["-f", "lavfi", "-i", "gradients=size=540x960:c0=0xFF7A18:c1=0xFF1E56:c2=0xFFD166:x0=0:y0=0:x1=540:y1=960:speed=0.03:rate=30"]
+        lkw = "+".join(f"between(t,{b:.3f},{b + 0.35:.3f})" for b in fx[::3]) or "0"
+        boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[bxf];[{li}:v]scale={bw}:{bh},format=yuv420p[lk];[bxf][lk]blend=all_mode=screen:all_opacity=0.45:enable='{lkw}'[box];"
+    else:
+        boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
     bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:3,eq=brightness=-0.22:saturation=0.75,scale={CW}:{CH},setsar=1[bg];"
-          if (plan.get("background") or "blur") != "black" else f"[v2]scale={CW}:{CH},drawbox=c=black:t=fill[bg];")
+          if (plan.get("background") or "black") != "black" else f"[v2]scale={CW}:{CH},drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +
-          f"[c3]ass={ass}:fontsdir=skycaps/remotion/public/fonts,fps={FPS},format=yuv420p[vout];"
+          f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,fps={FPS},format=yuv420p[vout];"
           f"[1:a]alimiter=limit=0.95[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
          "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
@@ -458,7 +721,7 @@ def qa_frames(path, total, L):
     try:
         import cv2
         bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
-        cut = 0; seen = 0; t = 1.0
+        cut = 0; seen = 0; t = 1.0; hook_ov = 0
         while t < total:
             raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", "-vf",
                                   f"crop={bw}:{bh}:{bx}:{by},scale={bw // 2}:{bh // 2}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
@@ -469,8 +732,10 @@ def qa_frames(path, total, L):
                 for x, y, w, h in detect(img):
                     seen += 1
                     if x < 3 or x + w > w2 - 3: cut += 1
+                    hk = QA["layout"].get("hook")
+                    if hk and L.get("full") and not (y + h < (hk[1] - by) / 2 or y > (hk[1] - by + hk[3]) / 2 or x + w < 0 or x > w2): hook_ov += 1
             t += 2.0
-        QA["faces"]["visual"] = {"faces_seen": seen, "touching_box_edge": cut}
+        QA["faces"]["visual"] = {"faces_seen": seen, "touching_frame_edge": cut, "faces_under_hook_box": hook_ov}
         n = int(total // 2) + 1; rows = (n + 5) // 6
         run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vf", f"fps=0.5,scale=360:640,tile=6x{rows}", "-frames:v", "1", "contact.png"])
     except Exception as e:
