@@ -23,7 +23,7 @@ async def flood(coro_fn):
         try:
             return await coro_fn()
         except FloodWaitError as e:
-            log(f"FLOODWAIT={e.seconds}s")
+            log(f"W:{e.seconds}")
             await asyncio.sleep(e.seconds + 3)
     raise RuntimeError("flood")
 
@@ -37,7 +37,8 @@ def info(m):
     if not (d.mime_type or "").startswith("video") and not name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".webm")):
         return None
     cap = m.message or ""
-    q1080 = h >= 1080 or w >= 1920 or bool(QRE.search(name) or QRE.search(cap))
+    q1080 = (max(h, w) >= 1080 and min(h, w) >= 700) or bool(QRE.search(name) or QRE.search(cap))
+    if d.size < 300 * 1024 ** 2: q1080 = False  # skip clips/reels; want real episodes/movies
     return {"name": name, "caption": cap[:200], "size": d.size, "h": h, "w": w, "ok": q1080 and d.size <= MAXSIZE}
 
 def score(i):
@@ -61,8 +62,8 @@ async def main():
     c = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await c.connect()
     if not await c.is_user_authorized():
-        log("NOT_AUTHORIZED"); return 1
-    log("CONNECTED")
+        log("S0:x"); return 1
+    log("S0:ok")
     dialogs = [d async for d in c.iter_dialogs(limit=200)]
     # 1 vaults
     vaults = {}; created = []
@@ -75,7 +76,7 @@ async def main():
             r = await flood(lambda: c(functions.channels.CreateChannelRequest(title=v, about="", broadcast=True)))
             vaults[v] = r.chats[0]; created.append(v)
     report["steps"]["vaults"] = {"existing": [v for v in VAULTS if v not in created], "created": created}
-    log(f"VAULT_OK created={len(created)} existing={len(VAULTS)-len(created)}")
+    log(f"S1:{len(created)}{len(VAULTS)-len(created)}")
     vault_ids = {getattr(e, "id", None) for e in vaults.values()}
     # 2 search
     hits = []; searched = 0
@@ -88,50 +89,50 @@ async def main():
         for m, i in await search_chat(c, e):
             hits.append((m, i, d.name))
     good = [h for h in hits if h[1]["ok"]]
-    log(f"SEARCH_HITS={len(hits)} QUALIFIED={len(good)} DIALOGS_SEARCHED={searched}")
+    log(f"S2:h{len(hits)}q{len(good)}")
     report["steps"]["dialog_search"] = {"dialogs": searched, "hits": [{"chat": h[2], "name": h[1]["name"], "size": h[1]["size"], "h": h[1]["h"]} for h in hits[:30]]}
     joined = False
     if not good:
         # 3 public channel search (max 1 join)
         r = await flood(lambda: c(functions.contacts.SearchRequest(q=QUERY, limit=10)))
         cands = [ch for ch in r.chats if isinstance(ch, types.Channel) and ch.username and not ch.megagroup]
-        log(f"PUBLIC_CANDIDATES={len(cands)}")
+        log(f"S3:c{len(cands)}")
         report["steps"]["public_search"] = {"candidates": [x.title for x in cands]}
         if cands:
             await nap()
             ch = cands[0]
             await flood(lambda: c(functions.channels.JoinChannelRequest(ch)))
             joined = True; report["steps"]["joined"] = ch.title
-            log("JOINED=1")
+            log("J:1")
             for m, i in await search_chat(c, ch):
                 hits.append((m, i, ch.title))
             good = [h for h in hits if h[1]["ok"]]
-            log(f"SEARCH_HITS_AFTER_JOIN={len(hits)} QUALIFIED={len(good)}")
+            log(f"S3:h{len(hits)}q{len(good)}")
     report["joined"] = joined
     if not good:
-        log("NO_QUALIFIED_FILE"); return 0
+        log("F:-"); return 0
     good.sort(key=lambda h: score(h[1]), reverse=True)
     m, i, chatname = good[0]
     report["best"] = {"chat": chatname, **i}
-    log(f"BEST size={i['size']/1024**3:.2f}GB height={i['h']}")
+    log("B:ok")
     # 4 forward / fallback
     vault = vaults["Raw_Media_Vault"]
     await nap()
     try:
         await flood(lambda: c.forward_messages(vault, m))
-        report["method"] = "forward"; log("FORWARD_OK")
+        report["method"] = "forward"; log("F:ok")
     except ChatForwardsRestrictedError:
-        log("FORWARD_BLOCKED")
+        log("F:x")
         await nap(5, 10)
         path = await c.download_media(m, file="dl_tmp.bin")
-        log(f"DOWNLOAD_OK size={os.path.getsize(path)/1024**3:.2f}GB height={i['h']}")
+        log("D:ok")
         await nap()
         await flood(lambda: c.send_file(vault, path, supports_streaming=True, caption=""))
         os.remove(path)
-        report["method"] = "download+upload"; log("UPLOAD_OK")
+        report["method"] = "download+upload"; log("U:ok")
     except Exception as ex:
         if "forward" in str(ex).lower() and "restrict" in str(ex).lower():
-            log("FORWARD_BLOCKED(other)")
+            log("F:x2")
         raise
     await c.disconnect()
     return 0
@@ -141,13 +142,13 @@ def finish(rc):
     pk = public.PublicKey(open("report_pubkey.txt").read().strip().encode(), encoding.Base64Encoder())
     enc = public.SealedBox(pk).encrypt(json.dumps(report, ensure_ascii=False).encode())
     open("report.enc", "wb").write(base64.b64encode(enc))
-    log(f"REPORT_ENCRYPTED total={report['seconds']}s")
+    log(f"R:ok t={report['seconds']}")
     sys.exit(rc)
 
 try:
     rc = asyncio.run(main())
 except BaseException as ex:
     report["error"] = type(ex).__name__ + ": " + str(ex)[:300]
-    log("ERROR " + type(ex).__name__)
+    log("E:1")
     rc = 1
 finish(rc)
