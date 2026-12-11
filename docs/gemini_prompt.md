@@ -9,7 +9,12 @@ Rules:
 - beat_montage pe approx_time do = montage shots kahan se lene hain (±1 min).
 - Har enum field mein sirf EK value chuno (neeche options diye hain).
 - Total video 30-60 sec: dialogue_clip blocks + ek beat_montage (duration_sec).
-- dialogue_start / dialogue_end = EXACT English subtitle lines. approx_time "HH:MM:SS" bhi do (fallback ke liye, ±3 min).
+- dialogue_start / dialogue_end = EXACT English subtitle wording (word-for-word jaise .srt mein likha hai, paraphrase NAHI).
+  dialogue_start = clip ki pehli line, dialogue_end = clip ki aakhri line (end hamesha start ke baad).
+- Har dialogue_clip MAX 12 sec ka ho (start line se end line tak). Lamba scene ho to do blocks bana do.
+- Har dialogue_clip aur har overlay_voiceover_cue mein approx_time "HH:MM:SS" ZAROOR do (system ±4 min mein dhundta hai,
+  start+end dono match + whisper se audio verify karta hai; match na mile to block fail hota hai, filler nahi lagta).
+- overlay_voiceover_cues: dialogue_start = EXACT subtitle line (chhoti, 1 line) + approx_time; ye montage ke upar voice + caption aayega.
 - Series/anime/cartoon: sources mein season + episode zaroor do; har block mein source_id.
 - history_key = title + scenes ka unique naam (repeat lock). Kabhi purana scene repeat mat karo.
 - audio.song_id SIRF neeche wali song list se. beat_drop_sync_block_order = jis block ke start pe drop aaye (usually beat_montage).
@@ -18,10 +23,12 @@ Rules:
 Options:
 content_type: movie | series | anime | cartoon | game_trailer
 layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | vignette_rounded | zoom_crop
-  (default no-crop. zoom_crop SIRF epic single-character shots ke liye; kisi block pe bhi "frame_mode" + "crop_focus": auto_face|left|center|right de sakte ho.
-   Face fit na ho to system khud blur_letterbox kar deta hai.)
+  (default no-crop 16:9 box. zoom_crop = moderate 4:5 box (kabhi full 9:16 nahi), face-tracked, har face pura andar +12% jagah;
+   faces fit na ho to wahi box rehta hai aur andar ka shot 1:1 / full 16:9 tak wide ho jata hai. Poori video ek hi frame/box.
+   zoom_crop SIRF epic single-character / close-up heavy scenes ke liye. layout.background: blur | black (default blur).)
 color_grade.lut_preset: anime_vibrant_sharp | dark_teal_gold | icy_blue_dark | muted_minimal | hdr_gaming | natural_clean
-layout.top_hook_text: short hook (emoji allowed) jo video ke theek UPAR dikhega; layout.top_hook_style: white_box_above_video | clean_white_on_black;
+layout.top_hook_text: short hook (emoji allowed, max ~60 chars) — video box ke theek upar, usse touch karta hua box;
+  layout.top_hook_style: white_box_above_video (DEFAULT: white box + bold black text) | clean_white_on_black;
   layout.top_hook_duration_sec: "full_video" ya seconds
 publish_meta: {title, description, hashtags[], credits} (Telegram caption ban jayega, max 1024 chars)
 caption_engine.style: multicolor_glow_pill | minimal_white_center | one_word_stroke | cinematic_keyword_glow | neon_title_cards
