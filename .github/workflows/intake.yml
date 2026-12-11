@@ -12,6 +12,10 @@ on:
         description: "1 = encrypted final video artifact for the box"
         required: false
         default: "0"
+      retry_failed:
+        description: "1 = retry plans previously marked failed on fetch/cap"
+        required: false
+        default: "0"
 permissions:
   contents: read
 jobs:
@@ -40,6 +44,7 @@ jobs:
           EDITPLANS_FOLDER_ID: ${{ secrets.EDITPLANS_FOLDER_ID }}
           PLAN_BLOB: ${{ inputs.plan_blob }}
           EVENT_NAME: ${{ github.event_name }}
+          RETRY_FAILED: ${{ inputs.retry_failed }}
           GH_TOKEN: ${{ github.token }}
         run: python -u scripts/plan_queue.py check
 
@@ -82,6 +87,7 @@ jobs:
           FILTER_BOT: ${{ secrets.FILTER_BOT }}
           OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
           WANT_ARTIFACT: ${{ inputs.want_artifact }}
+          RETRY_FAILED: ${{ inputs.retry_failed }}
         run: python -u scripts/plan_queue.py run
       - name: Save state + wipe
         if: always()
