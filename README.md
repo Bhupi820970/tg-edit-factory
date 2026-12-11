@@ -5,7 +5,7 @@ Saari choices (scene, cuts, song, beat drop, flashback) **Gemini ke plan** se aa
 
 ## Flow (simple)
 1. **Gemini app** roz plan likhta hai (format: `docs/gemini_prompt.md`) aur Google Drive folder **EditPlans** mein file save karta hai.
-2. **intake** (roz 11:00 IST, ya manual): Drive se naya plan padhta hai → schema check → purane edits se repeat check.
+2. **intake** (har ~10 min, ya manual; pehle sasta check, naya plan na ho toh seconds me band, Telegram nahi chhuta; plan_*.json koi bhi naam; ek run saare naye plans ek-ek karke fetch+render karta hai, oldest first; fail plan max 2 baar): Drive se naya plan padhta hai → schema check → purane edits se repeat check.
    Plan na mile toh fallback queue, warna skip + Telegram Saved Messages mein note.
 3. **Telegram userbot** (`userbot/fetch.py`, owner ke spare Telegram account pe, GitHub runner se):
    - pehle **Raw_Media_Vault** (private channel) mein file dhundta hai;

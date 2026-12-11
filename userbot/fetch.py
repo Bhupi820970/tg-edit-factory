@@ -112,7 +112,10 @@ async def main():
     save_enc("data/state.enc", state)
     await c.disconnect()
     blob = enc_bytes(json.dumps({"plan": plan, "vault_ids": ids, "artifact": os.environ.get("WANT_ARTIFACT") == "1"}).encode()).decode()
-    st = gh_dispatch("media_ready", {"blob": blob}); log(f"R:{st}")
+    if os.environ.get("INLINE_RENDER") == "1":      # queue runner renders next, in the same job (no dispatch)
+        open("render_blob.txt", "w").write(blob); log("R:inline")
+    else:
+        st = gh_dispatch("media_ready", {"blob": blob}); log(f"R:{st}")
     return 0
 
 try:

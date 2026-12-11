@@ -70,6 +70,7 @@ async def tg_client():
     c = TelegramClient(StringSession(os.environ["TG_SESSION"]), int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"])
     await c.connect()
     if not await c.is_user_authorized():
+        log("E:auth")
         raise RuntimeError("tg not authorized")
     return c
 

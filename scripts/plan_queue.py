@@ -1,0 +1,231 @@
+"""Plan queue. Public repo: logs are coded only (no titles/ids/names).
+  check : cheap, no Telegram. Lists Drive 'EditPlans', decides if a worker run is needed (writes work=0/1 to GITHUB_OUTPUT).
+  run   : worker. Processes ALL unprocessed plans one by one, oldest first (fetch -> render inline), marks each done/failed.
+Tracking = data/state.enc (encrypted): plans[drive_file_id] = {mt: modifiedTime, status, attempts, reason}.
+Plans are data only: parsed + schema-validated, never executed."""
+import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request
+sys.path.insert(0, os.path.dirname(__file__))
+
+MAX_ATTEMPTS = 2
+AUTH_BACKOFF = 3600            # s: after a Telegram auth failure cron stops retrying for 1 h (manual run ignores it)
+DEFAULT_FLOOR = "2026-12-10T18:30:00Z"
+FINAL = ("done", "dup", "invalid", "skipped")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def log(c): print(c, flush=True)
+
+# ---------------- pure logic (unit-testable) ----------------
+def wanted(name, mime):
+    n = (name or "").lower()
+    if not n.startswith("plan_"): return False
+    return n.endswith(".json") or mime in ("application/vnd.google-apps.document", "text/plain")
+
+def migrate(state, files):
+    """First run on the new schema: old 'processed' id list -> done; older leftovers (never picked by the old newest-first
+    logic) are baselined as skipped so they are not rendered by surprise."""
+    if "plans" in state: return state
+    old = set(state.get("processed", []))
+    cts = [f["ct"] for f in files if f["id"] in old]
+    floor = max(cts) if cts else DEFAULT_FLOOR
+    plans = {}
+    for f in files:
+        if f["id"] in old: plans[f["id"]] = {"mt": f["mt"], "status": "done", "attempts": 1}
+        elif f["ct"] <= floor: plans[f["id"]] = {"mt": f["mt"], "status": "skipped", "attempts": 0, "reason": "baseline"}
+    state["plans"] = plans
+    return state
+
+def unprocessed(state, files):
+    """Files still to do, oldest first. Same id + same modifiedTime that is final/failed(max attempts) is skipped."""
+    plans = state.get("plans", {})
+    out = []
+    for f in files:
+        e = plans.get(f["id"])
+        if e is None: out.append(f); continue
+        same = e.get("mt") is None or e.get("mt") == f["mt"]
+        if not same: out.append(f); continue                 # edited / re-uploaded -> new version
+        if e.get("status") in FINAL or e.get("status") == "failed": continue
+        if e.get("attempts", 0) >= MAX_ATTEMPTS: continue    # retry/running but out of attempts
+        out.append(f)
+    out.sort(key=lambda f: (f["mt"], f["ct"]))
+    return out
+
+def attempts_for(state, f):
+    e = state.get("plans", {}).get(f["id"])
+    return 0 if (e is None or (e.get("mt") not in (None, f["mt"]))) else e.get("attempts", 0)
+
+# ---------------- Drive ----------------
+def list_drive():
+    sa, folder = os.environ.get("GDRIVE_SA_JSON"), os.environ.get("EDITPLANS_FOLDER_ID")
+    if not sa or not folder:
+        log("Q:nosa"); return None, None
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    creds = service_account.Credentials.from_service_account_info(json.loads(sa), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+    d = build("drive", "v3", credentials=creds, cache_discovery=False)
+    files, tok = [], None
+    while True:
+        r = d.files().list(q=f"'{folder}' in parents and trashed = false", pageSize=100, pageToken=tok,
+                           fields="nextPageToken,files(id,name,mimeType,createdTime,modifiedTime)",
+                           supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+        for f in r.get("files", []):
+            if wanted(f["name"], f["mimeType"]):
+                files.append({"id": f["id"], "name": f["name"], "mime": f["mimeType"], "mt": f["modifiedTime"], "ct": f["createdTime"]})
+        tok = r.get("nextPageToken")
+        if not tok: break
+    return d, files
+
+def read_text(d, f):
+    if f["mime"] == "application/vnd.google-apps.document":
+        return d.files().export(fileId=f["id"], mimeType="text/plain").execute().decode("utf-8", "ignore")
+    return d.files().get_media(fileId=f["id"], supportsAllDrives=True).execute().decode("utf-8", "ignore")
+
+# ---------------- check ----------------
+def other_active_runs():
+    repo, tok, me = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", ""), str(os.environ.get("GITHUB_RUN_ID", ""))
+    n = 0
+    for st in ("in_progress", "queued", "waiting"):
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?status={st}&per_page=50",
+                                     headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "tgef"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            n += sum(1 for x in json.load(r).get("workflow_runs", []) if str(x["id"]) != me)
+    return n
+
+def set_output(v):
+    p = os.environ.get("GITHUB_OUTPUT")
+    if p: open(p, "a").write(f"work={v}\n")
+    log(f"Q:work={v}")
+
+def check():
+    from common import load_enc
+    manual = os.environ.get("EVENT_NAME") == "workflow_dispatch"
+    if os.environ.get("PLAN_BLOB", "").strip(): return set_output(1)
+    state = load_enc("data/state.enc", {})
+    if not manual:
+        if time.time() - state.get("auth_fail", 0) < AUTH_BACKOFF: log("Q:halt"); return set_output(0)
+        try:
+            if other_active_runs(): log("Q:busy"); return set_output(0)
+        except Exception: log("Q:busy?")        # can't tell -> the shared concurrency group still keeps it serial
+    d, files = list_drive()
+    if files is None: return set_output(0)
+    state = migrate(state, files)
+    todo = unprocessed(state, files)
+    log(f"Q:todo={len(todo)}")
+    set_output(1 if todo else 0)
+
+# ---------------- run ----------------
+def git(*a):
+    return subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True)
+
+def push_state():
+    git("config", "user.name", "tgef-bot"); git("config", "user.email", "tgef-bot@users.noreply.github.com")
+    git("add", "data/state.enc", "data/history.enc", "data/songs_catalog.enc")
+    if git("diff", "--cached", "--quiet").returncode != 0:
+        git("commit", "-qm", "state")
+        for _ in range(3):
+            git("pull", "-q", "--rebase")
+            if git("push", "-q").returncode == 0: return
+        log("Q:pushfail")
+
+def mark(fid, **kw):
+    if not fid: return
+    from common import load_enc, save_enc
+    st = load_enc("data/state.enc", {})
+    st.setdefault("plans", {}).setdefault(fid, {}).update(kw)
+    save_enc("data/state.enc", st)
+
+def step(script, extra_env, n):
+    """Run a repo script as a child process (fixed path, no shell); echo its coded output; report whether auth failed."""
+    env = {**os.environ, **extra_env}
+    p = subprocess.Popen([sys.executable, "-u", os.path.join(ROOT, script)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    auth = False
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        if line.strip() == "E:auth": auth = True
+    rc = p.wait()
+    for src in ("report_fetch.enc", "report_render.enc", "final.enc", "contact.enc"):
+        if os.path.exists(os.path.join(ROOT, src)):
+            os.replace(os.path.join(ROOT, src), os.path.join(ROOT, src.replace(".enc", f"_{n}.enc")))
+    return rc, auth
+
+def cleanup():
+    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png"], cwd=ROOT)
+
+def process(plan, fid, n, state_marks=True):
+    """fetch -> render for one validated plan. returns (ok, reason, auth_failed)."""
+    cleanup()
+    json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
+    rc, auth = step("userbot/fetch.py", {"INLINE_RENDER": "1"}, n)
+    if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
+        cleanup(); return False, ("auth" if auth else "fetch"), auth
+    blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
+    rc, auth = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
+    cleanup()
+    return rc == 0, ("auth" if auth else "render"), auth
+
+def run():
+    from common import load_enc, save_enc, note, write_report, dec_bytes
+    from plan_tools import extract_json, validate, is_duplicate
+    summary = {"done": 0, "failed": 0, "dup": 0, "invalid": 0}
+    n = 0; halted = False
+    blob = os.environ.get("PLAN_BLOB", "").strip()
+    if blob:                                           # manual: one encrypted plan, no Drive
+        n += 1
+        ok, why, auth = process(validate(json.loads(dec_bytes(blob.encode()))), None, n)
+        log(f"Q:{n}:{'done' if ok else 'fail:' + why}"); summary["done" if ok else "failed"] += 1
+        halted = auth
+    else:
+        d, files = list_drive()
+        if files is None: return 0
+        st = load_enc("data/state.enc", {}); st = migrate(st, files); save_enc("data/state.enc", st)
+        tried = set()
+        while not halted:
+            st = load_enc("data/state.enc", {})
+            todo = [f for f in unprocessed(st, files) if (f["id"], f["mt"]) not in tried]
+            if not todo:                               # plans dropped while we were busy -> pick them up too
+                d, files = list_drive()
+                todo = [f for f in unprocessed(st, files) if (f["id"], f["mt"]) not in tried]
+                if not todo: break
+            f = todo[0]; tried.add((f["id"], f["mt"])); n += 1
+            att = attempts_for(st, f) + 1
+            mark(f["id"], mt=f["mt"], status="running", attempts=att); push_state()
+            log(f"Q:{n}:start a{att}")
+            try:
+                plan = extract_json(read_text(d, f))
+                plan = validate(plan)
+            except Exception as e:
+                mark(f["id"], status="invalid", reason="schema"); note(stage="queue", file=f["name"], invalid=str(e)[:300])
+                summary["invalid"] += 1; log(f"Q:{n}:invalid"); push_state(); continue
+            if is_duplicate(plan, load_enc("data/history.enc", {})):
+                mark(f["id"], status="dup", reason="history"); summary["dup"] += 1; log(f"Q:{n}:dup"); push_state(); continue
+            plan.setdefault("date", datetime.date.today().isoformat())
+            note(stage="queue", n=n, title=plan["title"])
+            ok, why, auth = process(plan, f["id"], n)
+            if ok:
+                mark(f["id"], status="done", reason=""); summary["done"] += 1; log(f"Q:{n}:done")
+            elif auth:                                 # not the plan's fault: don't burn an attempt, stop, back off
+                mark(f["id"], status="retry", attempts=att - 1, reason="auth")
+                st = load_enc("data/state.enc", {}); st["auth_fail"] = int(time.time()); save_enc("data/state.enc", st)
+                log(f"Q:{n}:auth"); halted = True
+            else:
+                final = att >= MAX_ATTEMPTS
+                mark(f["id"], status="failed" if final else "retry", reason=why)
+                summary["failed"] += final; log(f"Q:{n}:fail:{why}:a{att}")
+            push_state()
+    if not halted and (summary["failed"] or summary["dup"] or summary["invalid"]):
+        step_msg = f"EditFactory - queue: done {summary['done']}, failed {summary['failed']}, repeat-skipped {summary['dup']}, bad-plan {summary['invalid']}"
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts/notify.py"), step_msg], cwd=ROOT)
+    log("Q:end " + json.dumps(summary))
+    write_report("report_intake.enc")
+    return 1 if halted else 0
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "run"
+    try:
+        if mode == "check":
+            check(); sys.exit(0)
+        sys.exit(run())
+    except SystemExit: raise
+    except Exception as e:
+        log(f"E:queue:{type(e).__name__}")
+        if mode == "check": set_output(0); sys.exit(0)   # transient Drive/API hiccup: skip this tick, no red run
+        sys.exit(1)
