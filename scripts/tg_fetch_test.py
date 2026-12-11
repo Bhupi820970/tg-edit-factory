@@ -109,34 +109,38 @@ async def bot_flow(c, bot, _):
     last = await c.get_messages(bot, limit=1)
     base = last[0].id if last else 0
     replies = []; seen = set()
-    # reuse an existing reply to this query (keeps it to ONE DM)
-    async for m in c.iter_messages(bot, limit=10):
-        if not m.out and QUERY.lower() in (m.message or "").lower() and (m.entities or m.buttons):
-            replies.append(m); seen.add(m.id); report["steps"]["bot_reused"] = True; base = m.id - 1; break
-    if not replies:
-        await asyncio.sleep(random.uniform(5, 12))
-        await flood(lambda: c.send_message(bot, QUERY))
-        log("B:dm")
-        end = time.time() + 90
-        while time.time() < end and not replies:
+    if TG.get("start"):
+        cands = [Cand((0, 0, 0), "forced", "https://t.me/x?start=" + TG["start"])]
+        log("B:fs")
+    else:
+        # reuse an existing reply to this query (keeps it to ONE DM)
+        async for m in c.iter_messages(bot, limit=10):
+            if not m.out and QUERY.lower() in (m.message or "").lower() and (m.entities or m.buttons):
+                replies.append(m); seen.add(m.id); report["steps"]["bot_reused"] = True; base = m.id - 1; break
+        if not replies:
+            await asyncio.sleep(random.uniform(5, 12))
+            await flood(lambda: c.send_message(bot, QUERY))
+            log("B:dm")
+            end = time.time() + 90
+            while time.time() < end and not replies:
+                await asyncio.sleep(5)
+                async for m in c.iter_messages(bot, min_id=base, limit=20):
+                    if m.out or m.id in seen: continue
+                    seen.add(m.id); replies.append(m)
+                    i = info(m)
+                    if i and i["ok"]:
+                        report["steps"]["bot_direct_file"] = i; return m, i
             await asyncio.sleep(5)
-            async for m in c.iter_messages(bot, min_id=base, limit=20):
-                if m.out or m.id in seen: continue
-                seen.add(m.id); replies.append(m)
-                i = info(m)
-                if i and i["ok"]:
-                    report["steps"]["bot_direct_file"] = i; return m, i
-        await asyncio.sleep(5)
-    cands = gather(replies)
-    report["steps"]["bot_replies"] = [{"text": (m.message or "")[:2000], "urls": [e.url for e in (m.entities or []) if isinstance(e, types.MessageEntityTextUrl)][:15], "buttons": [[(bt.text, bt.url or "", bool(bt.data)) for bt in row] for row in (m.buttons or [])][:10]} for m in replies]
-    log(f"B:r{len(replies)}c{len(cands)}")
-    if not cands: return None
+        cands = gather(replies)
+        report["steps"]["bot_replies"] = [{"text": (m.message or "")[:2000], "urls": [e.url for e in (m.entities or []) if isinstance(e, types.MessageEntityTextUrl)][:15], "buttons": [[(bt.text, bt.url or "", bool(bt.data)) for bt in row] for row in (m.buttons or [])][:10]} for m in replies]
+        log(f"B:r{len(replies)}c{len(cands)}")
+        if not cands: return None
     cands.sort(key=lambda x: x.key, reverse=True)
     pick = cands[0]
     report["steps"]["bot_pick"] = {"text": pick.text, "url": pick.url or ""}
     base2 = max([x.id for x in replies] + [base])
     await asyncio.sleep(random.uniform(5, 12))
-    mm = re.search(r"t\.me/[^?/]+\?start=([\w-]+)", pick.url or "")
+    mm = re.search(r"(?:t|telegram)\.me/[^?/]+\?start=([\w-]+)", pick.url or "")
     async def trigger():
         if mm: await flood(lambda: c.send_message(bot, "/start " + mm.group(1)))
         elif pick.btn is not None and pick.btn.data:
@@ -154,13 +158,13 @@ async def bot_flow(c, bot, _):
             if i: report["steps"]["bot_file"] = i; return x, i
             if not unlocked:
                 urls = [e.url for e in (x.entities or []) if isinstance(e, types.MessageEntityTextUrl)] + [bt.url for row in (x.buttons or []) for bt in row if bt.url]
-                gate = [u for u in urls if re.search(r"t\.me/(\+|joinchat/|[A-Za-z]\w{4,})", u) and "?start=" not in u and "=" not in u.split("t.me/")[-1]]
+                gate = [u for u in urls if re.search(r"(?:t|telegram)\.me/(\+|joinchat/|[A-Za-z]\w{4,})", u) and "?start=" not in u and "=" not in re.split(r"\.me/", u)[-1]]
                 if gate:
                     report["steps"]["unlock_url"] = gate[0]
                     unlocked = True
                     try:
                         await nap()
-                        tail = gate[0].split("t.me/")[-1].strip("/")
+                        tail = re.split(r"\.me/", gate[0])[-1].strip("/")
                         if tail.startswith("+") or tail.startswith("joinchat"):
                             hsh = tail.split("/")[-1].lstrip("+")
                             await flood(lambda: c(functions.messages.ImportChatInviteRequest(hsh)))
@@ -227,7 +231,9 @@ async def main():
         # bot DM
         bname = norm(TG.get("bot", ""))
         bot = None
-        for d in dialogs:
+        if TG.get("bot_user"):
+            bot = await c.get_entity(TG["bot_user"])
+        for d in ([] if bot else dialogs):
             if isinstance(d.entity, types.User) and d.entity.bot and (norm(d.name) == bname or bname in norm(d.name)):
                 bot = d.entity; break
         if not bot:
