@@ -416,7 +416,8 @@ def build(srcs, song, plan, cat_entry, out_path):
     if not sky_ok:
         make_ass(cap_events, "", cap.get("highlight_words", []), cap.get("style", "glow"), fg_h4k, ass, False); log("CAP:fb")
     hook_ass = os.path.join(WORK, "hook.ass")
-    make_ass([], hook, [], "glow", fg_h4k, hook_ass, hook_in_ass, float((plan.get("caption") or {}).get("hook_sec") or 3.2),
+    th = plan.get("top_hook")
+    make_ass([], "" if th else hook, [], "glow", fg_h4k, hook_ass, hook_in_ass, float((plan.get("caption") or {}).get("hook_sec") or 3.2),
              [(a, b, n) for (a, b), n in zip(dlg_windows, notes) if n])
     # audio: dialogue windows -> music low, montage -> music high
     win = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in dlg_windows)
@@ -427,8 +428,18 @@ def build(srcs, song, plan, cat_entry, out_path):
         ms = int(-offset * 1000); mus = f"[1:a]adelay={ms}|{ms},asetpts=PTS-STARTPTS"
     af = (f"{mus},aresample=48000,aformat=channel_layouts=stereo,volume='{mvol}':eval=frame,afade=t=in:d=0.4,afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2[m];"
           f"[0:a]aresample=48000[d];[d][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
-    vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:{float(plan.get("sharpen", 0.6)):.2f}:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p[vout]")
-    run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-i", song, "-i", canvas, "-filter_complex", af + ";" + vf2,
+    extra_in = []; ov = ""
+    if th and th.get("text"):
+        try:
+            import top_hook
+            png, hx, hy, hh = top_hook.make(th["text"], th.get("style"), 3840 // 2 - fg_h4k // 2, os.path.join(WORK, "tophook.png"))
+            d = th.get("duration"); en = "" if d in (None, "full_video") else f":enable='lte(t,{float(d):.2f})'"
+            extra_in = ["-loop", "1", "-i", png]; ov = f"[vb][3:v]overlay={hx}:{hy}{en}:shortest=1,format=yuv420p[vout]"; log("TH:ok")
+        except Exception as e:
+            note(stage="top_hook", err=f"{type(e).__name__}: {str(e)[:200]}"); log("TH:x")
+    sharp = float(plan.get("sharpen", 0.6))
+    vf2 = (f"[2:v]scale=2160:3840:flags=lanczos,unsharp=5:5:{sharp:.2f}:5:5:0.0,ass={ass}:fontsdir=skycaps/remotion/public/fonts,ass={hook_ass}:fontsdir=fonts,fps={FPS},format=yuv420p" + ("[vb];" + ov if ov else "[vout]"))
+    run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-i", song, "-i", canvas, *extra_in, "-filter_complex", af + ";" + vf2,
          "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
          "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
@@ -464,7 +475,15 @@ async def tg_part(blob):
     c = await tg_client(); ch = await channels(c)
     from telethon import types
     tag = "#" + os.urandom(4).hex()
-    await c.send_file(ch["Final_4K_Outputs"], out, caption=tag, supports_streaming=True,
+    cap_txt = tag
+    pm = plan.get("publish_meta") or {}
+    if pm:
+        parts = [pm.get("title") or "", pm.get("description") or "",
+                 " ".join(("#" + h.lstrip("#")) for h in (pm.get("hashtags") or [])), pm.get("credits") or ""]
+        cap_txt = "\n\n".join(x.strip() for x in parts if x and x.strip())
+        if len(cap_txt) > 1024:
+            cut_at = cap_txt.rfind(" ", 0, 1021); cap_txt = cap_txt[:cut_at if cut_at > 800 else 1021].rstrip() + "…"
+    await c.send_file(ch["Final_4K_Outputs"], out, caption=cap_txt, supports_streaming=True,
                       attributes=[types.DocumentAttributeVideo(duration=int(total), w=w, h=h, supports_streaming=True)])
     await c.disconnect(); log("U:ok")
     hist = load_enc("data/history.enc", {})

@@ -72,6 +72,9 @@ def normalize_v2(p):
         "effects": effects, "grade": GRADES.get(cg.get("lut_preset") or "natural_clean"),
         "sharpen": cg.get("sharpen_strength") if cg.get("sharpen_strength") is not None else 0.6,
         "frame_mode": lay.get("frame_mode") or "full_9x16",
+        "top_hook": {"text": lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",
+                     "duration": lay.get("top_hook_duration_sec") or "full_video"} if lay.get("top_hook_text") else None,
+        "publish_meta": p.get("publish_meta"),
     }
 
 def validate(plan):

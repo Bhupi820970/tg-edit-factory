@@ -75,6 +75,35 @@
             "center",
             "right"
           ]
+        },
+        "top_hook_text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 90
+        },
+        "top_hook_style": {
+          "enum": [
+            null,
+            "white_box_above_video",
+            "clean_white_on_black"
+          ]
+        },
+        "top_hook_duration_sec": {
+          "anyOf": [
+            {
+              "const": "full_video"
+            },
+            {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 60
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -397,6 +426,40 @@
               "right"
             ]
           }
+        }
+      }
+    },
+    "publish_meta": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 150
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1500
+        },
+        "hashtags": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "string",
+            "maxLength": 40
+          }
+        },
+        "credits": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 200
         }
       }
     }

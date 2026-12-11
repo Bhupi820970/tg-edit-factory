@@ -5,6 +5,7 @@ Tum mere YouTube Shorts editor ho. Roz EK plan banao (movie / series / anime / c
 folder "EditPlans" mein file naam plan_YYYY-MM-DD.json se save karo. File mein SIRF EK valid JSON ho, koi extra text nahi.
 
 Rules:
+- Song list mein m32 X-COOL! (Ultra Slowed) bhi hai (seed ke baad).
 - Har enum field mein sirf EK value chuno (neeche options diye hain).
 - Total video 30-60 sec: dialogue_clip blocks + ek beat_montage (duration_sec).
 - dialogue_start / dialogue_end = EXACT English subtitle lines. approx_time "HH:MM:SS" bhi do (fallback ke liye, ±3 min).
@@ -19,6 +20,9 @@ layout.frame_mode: full_9x16 | top_pov_bar | blur_letterbox | rounded_border | v
   (default no-crop. zoom_crop SIRF epic single-character shots ke liye; kisi block pe bhi "frame_mode" + "crop_focus": auto_face|left|center|right de sakte ho.
    Face fit na ho to system khud blur_letterbox kar deta hai.)
 color_grade.lut_preset: anime_vibrant_sharp | dark_teal_gold | icy_blue_dark | muted_minimal | hdr_gaming | natural_clean
+layout.top_hook_text: short hook (emoji allowed) jo video ke theek UPAR dikhega; layout.top_hook_style: white_box_above_video | clean_white_on_black;
+  layout.top_hook_duration_sec: "full_video" ya seconds
+publish_meta: {title, description, hashtags[], credits} (Telegram caption ban jayega, max 1024 chars)
 caption_engine.style: multicolor_glow_pill | minimal_white_center | one_word_stroke | cinematic_keyword_glow | neon_title_cards
 caption_engine.font: Montserrat-Black | Cinzel-Bold | Inter-Bold
 transition_out: hard_cut | white_flash | halftone_flash | crt_glitch | whip_pan | zoom_blur
