@@ -76,53 +76,75 @@ async def join_by_title(c, title):
     JOINS += 1; log(f"J:{JOINS}")
     return pick
 
-async def bot_flow(c, bot, vault_best):
-    """DM the bot once, read reply, pick a file. returns (msg, info) or None"""
-    global JOINS
-    last = (await c.get_messages(bot, limit=1))
-    base = last[0].id if last else 0
-    await asyncio.sleep(random.uniform(5, 12))
-    await flood(lambda: c.send_message(bot, QUERY))
-    log("B:dm")
-    replies = []; seen = set(); best_btn = None
-    end = time.time() + 90
-    while time.time() < end:
-        await asyncio.sleep(5)
-        async for m in c.iter_messages(bot, min_id=base, limit=20):
-            if m.out or m.id in seen: continue
-            seen.add(m.id); replies.append(m)
-            i = info(m)
-            if i and i["ok"]:
-                report["steps"]["bot_direct_file"] = i; return m, i
-        if any(m.buttons for m in replies) and time.time() > end - 60: break
-    rep = []
-    cands = []
+class Cand:
+    def __init__(self, key, text, url=None, btn=None, msg=None):
+        self.key, self.text, self.url, self.btn, self.msg = key, text, url, btn, msg
+
+def gather(replies):
+    from telethon.helpers import add_surrogate, del_surrogate
+    out = []
     for m in replies:
-        rep.append({"text": (m.message or "")[:300], "buttons": [[(b.text, b.url or "", bool(b.data)) for b in row] for row in (m.buttons or [])][:15]})
+        txt = m.message or ""
+        sg = add_surrogate(txt)
+        for e in (m.entities or []):
+            if isinstance(e, types.MessageEntityTextUrl):
+                ls = sg.rfind("\n", 0, e.offset) + 1
+                le = sg.find("\n", e.offset); le = len(sg) if le < 0 else le
+                line = del_surrogate(sg[ls:le])
+                out.append((line, e.url, None, m))
         for row in (m.buttons or []):
-            for b in row:
-                t = b.text or ""
-                if BAD.search(t): continue
-                sz = size_of(t)
-                if QRE.search(t) and (sz is None or MINSIZE <= sz <= MAXSIZE):
-                    res = 2160 if re.search(r"2160p|4k|uhd", t, re.I) else 1080
-                    cands.append(((res, sz or 0), b, m))
-    report["steps"]["bot_replies"] = rep
+            for bt in row:
+                out.append((bt.text or "", bt.url or None, bt, m))
+    cands = []
+    for line, url, bt, m in out:
+        if BAD.search(line) or not QRE.search(line): continue
+        sz = size_of(line)
+        if sz is not None and not (MINSIZE <= sz <= MAXSIZE): continue
+        res = 2160 if re.search(r"2160p|4k|uhd", line, re.I) else 1080
+        pen = 0 if not re.search(r"\bav1\b", line, re.I) else -1
+        cands.append(Cand((res, pen, sz or 0), line, url, bt, m))
+    return cands
+
+async def bot_flow(c, bot, _):
+    last = await c.get_messages(bot, limit=1)
+    base = last[0].id if last else 0
+    replies = []; seen = set()
+    # reuse an existing reply to this query (keeps it to ONE DM)
+    async for m in c.iter_messages(bot, limit=10):
+        if not m.out and QUERY.lower() in (m.message or "").lower() and (m.entities or m.buttons):
+            replies.append(m); seen.add(m.id); report["steps"]["bot_reused"] = True; base = m.id - 1; break
+    if not replies:
+        await asyncio.sleep(random.uniform(5, 12))
+        await flood(lambda: c.send_message(bot, QUERY))
+        log("B:dm")
+        end = time.time() + 90
+        while time.time() < end and not replies:
+            await asyncio.sleep(5)
+            async for m in c.iter_messages(bot, min_id=base, limit=20):
+                if m.out or m.id in seen: continue
+                seen.add(m.id); replies.append(m)
+                i = info(m)
+                if i and i["ok"]:
+                    report["steps"]["bot_direct_file"] = i; return m, i
+        await asyncio.sleep(5)
+    cands = gather(replies)
+    report["steps"]["bot_replies"] = [{"text": (m.message or "")[:2000], "urls": [e.url for e in (m.entities or []) if isinstance(e, types.MessageEntityTextUrl)][:15], "buttons": [[(bt.text, bt.url or "", bool(bt.data)) for bt in row] for row in (m.buttons or [])][:10]} for m in replies]
     log(f"B:r{len(replies)}c{len(cands)}")
     if not cands: return None
-    cands.sort(key=lambda x: x[0], reverse=True)
-    _, b, m = cands[0]
-    report["steps"]["bot_pick"] = b.text
-    await asyncio.sleep(random.uniform(5, 12))
+    cands.sort(key=lambda x: x.key, reverse=True)
+    pick = cands[0]
+    report["steps"]["bot_pick"] = {"text": pick.text, "url": pick.url or ""}
     base2 = max([x.id for x in replies] + [base])
-    if b.url:
-        mm = re.search(r"t\.me/[^?/]+\?start=([\w-]+)", b.url)
+    await asyncio.sleep(random.uniform(5, 12))
+    mm = re.search(r"t\.me/[^?/]+\?start=([\w-]+)", pick.url or "")
+    async def trigger():
         if mm: await flood(lambda: c.send_message(bot, "/start " + mm.group(1)))
-        else: return None
-    else:
-        try: await b.click()
-        except Exception: pass
-    log("B:click")
+        elif pick.btn is not None and pick.btn.data:
+            try: await pick.btn.click()
+            except Exception: pass
+    if not mm and not (pick.btn is not None and pick.btn.data):
+        report["steps"]["pick_no_action"] = True; return None
+    await trigger(); log("B:click")
     end = time.time() + 90; unlocked = False
     while time.time() < end:
         await asyncio.sleep(5)
@@ -130,28 +152,24 @@ async def bot_flow(c, bot, vault_best):
             if x.out: continue
             i = info(x)
             if i: report["steps"]["bot_file"] = i; return x, i
-            # force-subscribe gate: join at most that one channel
-            if not unlocked and x.buttons:
-                for row in x.buttons:
-                    for bb in row:
-                        if bb.url and re.search(r"t\.me/(\+|joinchat/|[A-Za-z]\w{4,})", bb.url) and "?start=" not in bb.url:
-                            report["steps"]["unlock_url_text"] = bb.text
-                            try:
-                                await nap(); ent = await c.get_entity(bb.url) if False else None
-                                if "+" in bb.url or "joinchat" in bb.url:
-                                    h = bb.url.split("/")[-1].lstrip("+")
-                                    await flood(lambda: c(functions.messages.ImportChatInviteRequest(h)))
-                                else:
-                                    ent = await c.get_entity(bb.url.split("/")[-1].split("?")[0])
-                                    await flood(lambda: c(functions.channels.JoinChannelRequest(ent)))
-                                unlocked = True; JOINS += 1; log("J:u")
-                            except Exception as e:
-                                report["steps"]["unlock_err"] = type(e).__name__
-                                unlocked = True
-                            break
-                    if unlocked: break
-                if unlocked and b.url and mm:
-                    await asyncio.sleep(5); await flood(lambda: c.send_message(bot, "/start " + mm.group(1)))
+            if not unlocked:
+                urls = [e.url for e in (x.entities or []) if isinstance(e, types.MessageEntityTextUrl)] + [bt.url for row in (x.buttons or []) for bt in row if bt.url]
+                gate = [u for u in urls if re.search(r"t\.me/(\+|joinchat/|[A-Za-z]\w{4,})", u) and "?start=" not in u and "=" not in u.split("t.me/")[-1]]
+                if gate:
+                    report["steps"]["unlock_url"] = gate[0]
+                    unlocked = True
+                    try:
+                        await nap()
+                        tail = gate[0].split("t.me/")[-1].strip("/")
+                        if tail.startswith("+") or tail.startswith("joinchat"):
+                            hsh = tail.split("/")[-1].lstrip("+")
+                            await flood(lambda: c(functions.messages.ImportChatInviteRequest(hsh)))
+                        else:
+                            ent = await c.get_entity(tail.split("?")[0])
+                            await flood(lambda: c(functions.channels.JoinChannelRequest(ent)))
+                        log("J:u"); await asyncio.sleep(5); await trigger()
+                    except Exception as ex:
+                        report["steps"]["unlock_err"] = type(ex).__name__
     return None
 
 async def main():
