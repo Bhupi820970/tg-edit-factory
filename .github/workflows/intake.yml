@@ -41,7 +41,7 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           DATA_KEY: ${{ secrets.DATA_KEY }}
-        run: python -u scripts/notify.py "EditFactory: aaj koi naya plan nahi mila, skip."
+        run: python -u scripts/notify.py "EditFactory - aaj koi naya plan nahi mila, skip"
       - name: Fetch media
         if: hashFiles('plan.json') != ''
         env:
