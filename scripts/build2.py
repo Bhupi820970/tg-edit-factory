@@ -85,9 +85,9 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             pairs.append((-(s1 + s2), dist, a1, b1, a2, b2, s1, s2))
     pairs.sort()
     tried = []
-    for p in pairs[:4]:
+    for p, (pa, pb) in [(p, w) for p in pairs[:4] for w in ((2.0, 2.0), (0.8, 1.0))]:
         _, _, a1, b1, a2, b2, s1, s2 = p
-        t0, t1 = max(0.0, L[a1][0] - 2.0), L[b2][1] + 2.0
+        t0, t1 = max(0.0, L[a1][0] - pa), L[b2][1] + pb
         arr = pcm(src, t0, t1 - t0)
         ws = words_of(arr)
         es, ee = toks(start_txt), toks(end_txt or start_txt)
@@ -288,6 +288,12 @@ def build(srcs, song, plan, cat_entry, out_path):
     tpos = 0.0
     def put_audio(src, st, dur, at):
         a = pcm(src, st, dur, SR, 2, "loudnorm=I=-14:TP=-1.5:LRA=11,acompressor=threshold=-20dB:ratio=2.5:attack=10:release=150")
+        a = np.array(a, np.float32)
+        fr = a[: len(a) // 480 * 480].reshape(-1, 480, 2); e = np.sqrt((fr ** 2).mean(axis=(1, 2)))
+        act = e[e > 10 ** (-45 / 20)]
+        if len(act):
+            g = 10 ** (-18 / 20) / float(np.sqrt((act ** 2).mean()))     # speech active RMS -> -18 dBFS (~-14 LUFS speech)
+            a *= min(g, 0.98 / max(1e-6, float(np.abs(a).max())))
         i = int(at * SR); n = min(len(a), len(dlg) - i)
         if n > 0: dlg[i:i + n] += a[:n]
     def add_shots(info, t0, sw, sh):
@@ -363,9 +369,23 @@ def build(srcs, song, plan, cat_entry, out_path):
     gdb = mon_db + (dlg_db - mon_db) * wgt
     env = (10 ** (gdb / 20)).astype(np.float32)
     env *= np.clip(t / 0.4, 0, 1) * np.clip((total - t) / 1.2, 0, 1)
+    dm0 = wgt >= 0.999
+    if dm0.any():   # guarantee speech sits >= 12 dB above the ducked music
+        sp = dlg_[dm0]; frs = sp[: len(sp) // 480 * 480].reshape(-1, 480, 2); ee = np.sqrt((frs ** 2).mean(axis=(1, 2)))
+        act = ee[ee > 10 ** (-45 / 20)]
+        if len(act):
+            d_db = 20 * np.log10(float(np.sqrt((act ** 2).mean())) + 1e-9)
+            m_db = 20 * np.log10(float(np.sqrt(((mus[dm0] * env[dm0, None]) ** 2).mean())) + 1e-9)
+            extra = min(0.0, (d_db - 12) - m_db)
+            env *= (10 ** (extra * wgt / 20)).astype(np.float32)
+            QA["audio_fix_db"] = round(extra, 1)
     mus *= env[:, None]
     def rms_db(x):
-        return round(float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9)), 1)
+        if len(x) >= 480:
+            fr = x[: len(x) // 480 * 480].reshape(-1, 480, x.shape[1]); e = np.sqrt((fr ** 2).mean(axis=(1, 2)))
+            e = e[e > 10 ** (-60 / 20)]
+            if len(e): return round(float(20 * np.log10(np.sqrt((e ** 2).mean()) + 1e-9)), 1)
+        return -99.0
     dm = np.zeros(n, bool)
     for a, b, kk in dlg_windows:
         if kk >= 1: dm[int(a * SR):int(b * SR)] = True
@@ -391,6 +411,11 @@ def build(srcs, song, plan, cat_entry, out_path):
         sty = CRot.STYLES.get((plan.get("caption") or {}).get("sky_style") or "P07") or CRot.STYLES["P07"]
         rr = DC.build(words, total, lay, faces_at=faces_at, out_ass=Path(ass), shots=shots_tl, style=sty)
         sky = bool(rr); log("CAP:sky" if sky else "CAP:none")
+        if sky:   # readable size on the 4K canvas (same look, bigger)
+            txt = open(ass).read()
+            txt = re.sub(r"\\fs(\d+)", lambda m_: "\\fs" + str(round(int(m_.group(1)) * 1.7)), txt)
+            txt = re.sub(r"^(Style: [^,]+,[^,]+,)(\d+)", lambda m_: m_.group(1) + str(round(int(m_.group(2)) * 1.7)), txt, flags=re.M)
+            open(ass, "w").write(txt)
     except Exception as e:
         note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
     if not sky:
