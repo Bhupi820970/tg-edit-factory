@@ -7,6 +7,7 @@ import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
 
 MAX_ATTEMPTS = 3
+JOB_BUDGET = 240 * 60          # s: stop cleanly after 4 h so large 15-20 file batches hand off safely to next cron
 AUTH_BACKOFF = 3600            # s: after a Telegram auth failure cron stops retrying for 1 h (manual run ignores it)
 DEFAULT_FLOOR = "2026-12-10T18:30:00Z"
 FINAL = ("done", "dup", "invalid", "skipped")
@@ -189,8 +190,10 @@ def run():
         d, files = list_drive()
         if files is None: return 0
         st = load_enc("data/state.enc", {}); st = migrate(st, files); save_enc("data/state.enc", st)
-        tried = set()
+        tried = set(); t_start = time.time(); fail_notes = []
         while not halted:
+            if n and (time.time() - t_start) > JOB_BUDGET:
+                log("Q:budget"); break
             st = load_enc("data/state.enc", {})
             todo = [f for f in unprocessed(st, files, retry_failed=retry_failed) if (f["id"], f["mt"]) not in tried]
             if not todo:                               # plans dropped while we were busy -> pick them up too
@@ -206,7 +209,7 @@ def run():
                 plan = validate(plan)
             except Exception as e:
                 mark(f["id"], status="invalid", reason="schema"); note(stage="queue", file=f["name"], invalid=str(e)[:300])
-                summary["invalid"] += 1; log(f"Q:{n}:invalid"); push_state(); continue
+                summary["invalid"] += 1; fail_notes.append(f"{f['name']} (bad JSON)"); log(f"Q:{n}:invalid"); push_state(); continue
             if is_duplicate(plan, load_enc("data/history.enc", {})):
                 mark(f["id"], status="dup", reason="history"); summary["dup"] += 1; log(f"Q:{n}:dup"); push_state(); continue
             plan.setdefault("date", datetime.date.today().isoformat())
@@ -226,9 +229,11 @@ def run():
                 final = att >= MAX_ATTEMPTS
                 mark(f["id"], status="failed" if final else "retry", reason=why)
                 summary["failed"] += final; log(f"Q:{n}:fail:{why}:a{att}")
+                if final: fail_notes.append(f"{f['name']} ({why})")
             push_state()
     if not halted and (summary["failed"] or summary["dup"] or summary["invalid"]):
-        step_msg = f"EditFactory - queue: done {summary['done']}, failed {summary['failed']}, repeat-skipped {summary['dup']}, bad-plan {summary['invalid']}"
+        extra = (" | " + ", ".join(fail_notes[:4])) if fail_notes else ""
+        step_msg = f"EditFactory: done {summary['done']}, failed {summary['failed']}, dup {summary['dup']}, bad {summary['invalid']}{extra}"
         subprocess.run([sys.executable, os.path.join(ROOT, "scripts/notify.py"), step_msg], cwd=ROOT)
     log("Q:end " + json.dumps(summary))
     write_report("report_intake.enc")
