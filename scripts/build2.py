@@ -470,7 +470,7 @@ def _center_place(tw, th, lay, faces, locked=None):
 def build(srcs, song, plan, cat_entry, out_path):
     QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}})
     audio = plan.get("audio") or {}
-    dlg_db = float(audio.get("dialogue_db", -18)); mon_db = float(audio.get("montage_db", -3))
+    dlg_db = float(audio.get("dialogue_db", -16)); mon_db = float(audio.get("montage_db", -3))
     effects = set(plan.get("effects") or [])
     mode = "zoom_crop" if plan.get("frame_mode") == "zoom_crop" else "letterbox"
     L = layout_for(mode)
@@ -607,10 +607,31 @@ def build(srcs, song, plan, cat_entry, out_path):
             if s.get("transition_out") == "white_flash": flashes.append(tpos + d - 0.06)
             tpos += d
         else:
+            def _best_action_ts(src_p, t_hint, d_clip):
+                try:
+                    best_t, best_sc = max(0.0, t_hint), -1.0
+                    for off in (0.0, 5.0, -5.0, 12.0, -10.0, 20.0):
+                        tc = max(1.0, t_hint + off)
+                        raw = subprocess.run(
+                            ["ffmpeg", "-v", "error", "-ss", f"{tc:.2f}", "-i", src_p, "-t", "0.5",
+                             "-vf", "fps=4,scale=160:90,format=gray", "-f", "rawvideo", "-"],
+                            capture_output=True, timeout=15).stdout
+                        nf = len(raw) // (160 * 90)
+                        if nf < 2: continue
+                        arr = np.frombuffer(raw[:nf * 160 * 90], np.uint8).reshape(nf, 90, 160).astype(np.float32)
+                        luma = float(arr.mean())
+                        if luma < 22.0: continue
+                        motion = float(np.abs(np.diff(arr, axis=0)).mean())
+                        if motion > best_sc:
+                            best_sc, best_t = motion, tc
+                    return best_t
+                except Exception:
+                    return max(0.0, t_hint)
             for j in range(len(grid) - 1):
                 d = grid[j + 1] - grid[j]
                 if d < 0.2: continue
                 k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
+                t = _best_action_ts(srcs[k], t, d)
                 p = os.path.join(WORK, f"m{j}.mp4")
                 info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=False)
                 segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
@@ -641,10 +662,39 @@ def build(srcs, song, plan, cat_entry, out_path):
     QA["voiceover"] = cue_q
     tl = os.path.join(WORK, "box_tl.mp4"); R.assemble(segs, tl); log("C:ok")
     for p in segs: os.remove(p)
-    # ---- audio mix (numpy): music envelope with 150 ms ramps
+    try:
+        tl_dur = float(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", tl],
+            text=True, timeout=20).strip())
+        if 1.0 < tl_dur < total:
+            total = tl_dur
+    except Exception:
+        pass
+    # ---- audio mix (numpy): continuous background music from 0s (never dead silence before montage)
     n = int(total * SR); dlg_ = dlg[:n]
-    mus = pcm(song, max(0, offset), total + 1, SR, 2)
-    if offset < 0: mus = np.concatenate([np.zeros((int(-offset * SR), 2), np.float32), mus])
+    if len(dlg_) < n:
+        dlg_ = np.concatenate([dlg_, np.zeros((n - len(dlg_), 2), np.float32)])
+    mus_main = pcm(song, max(0, offset), total + 2, SR, 2)
+    if offset < 0:
+        need = int(-offset * SR)
+        intro_dur = max(4.0, min(float(drop) if drop > 3.0 else 20.0, float(song_len or 30.0)))
+        intro = pcm(song, 0.0, intro_dur, SR, 2)
+        if len(intro) < SR:
+            intro = mus_main if len(mus_main) >= SR else np.zeros((SR, 2), np.float32)
+        reps = (need // max(1, len(intro))) + 2
+        pre = np.tile(intro, (reps, 1))[:need].astype(np.float32)
+        xf = min(int(0.15 * SR), len(pre), len(mus_main))
+        if xf > 0:
+            fade = np.linspace(0.0, 1.0, xf, dtype=np.float32)[:, None]
+            pre[-xf:] = pre[-xf:] * (1.0 - fade) + mus_main[:xf] * fade
+            mus = np.concatenate([pre, mus_main[xf:]])
+        else:
+            mus = np.concatenate([pre, mus_main])
+    else:
+        mus = mus_main
+    if len(mus) < n and len(mus) > SR:
+        reps = (n // len(mus)) + 2
+        mus = np.tile(mus, (reps, 1))
     mus = np.array(mus[:n], np.float32)
     if len(mus) < n: mus = np.concatenate([mus, np.zeros((n - len(mus), 2), np.float32)])
     t = np.arange(n) / SR; wgt = np.zeros(n, np.float32); rp = 0.15
@@ -701,11 +751,8 @@ def build(srcs, song, plan, cat_entry, out_path):
         sky = bool(rr); log("CAP:sky" if sky else "CAP:none")
         if sky:
             _recolor(ass, plan.get("caption") or {})
-        if sky:   # readable size on the 4K canvas (Skywalker look at 0.8x size)
-            txt = open(ass).read()
-            txt = re.sub(r"\\fs(\d+)", lambda m_: "\\fs" + str(round(int(m_.group(1)) * 0.8)), txt)
-            txt = re.sub(r"^(Style: [^,]+,[^,]+,)(\d+)", lambda m_: m_.group(1) + str(round(int(m_.group(2)) * 0.8)), txt, flags=re.M)
-            open(ass, "w").write(txt)
+        if sky:   # full crisp mobile-readable Skywalker caption size
+            pass
     except Exception as e:
         note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
     if not sky:
@@ -730,7 +777,7 @@ def build(srcs, song, plan, cat_entry, out_path):
           f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,setdar=9/16,fps={FPS},format=yuv420p[vout];"
           f"[1:a]alimiter=limit=0.95[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
-         "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-t", f"{total:.3f}",
+         "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-shortest", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
          "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
     log("X:ok"); os.remove(tl); os.remove(wav)
