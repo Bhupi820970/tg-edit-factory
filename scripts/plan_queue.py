@@ -6,7 +6,7 @@ Plans are data only: parsed + schema-validated, never executed."""
 import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
 
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 3
 AUTH_BACKOFF = 3600            # s: after a Telegram auth failure cron stops retrying for 1 h (manual run ignores it)
 DEFAULT_FLOOR = "2026-12-10T18:30:00Z"
 FINAL = ("done", "dup", "invalid", "skipped")
@@ -45,7 +45,7 @@ def unprocessed(state, files, retry_failed=False):
         if not same: out.append(f); continue                 # edited / re-uploaded -> new version
         if e.get("status") in FINAL: continue
         if e.get("status") == "failed":
-            if retry_failed and e.get("reason") in ("fetch", "cap"):
+            if retry_failed and e.get("reason") in ("fetch", "cap", "render"):
                 out.append(f)
             continue
         if e.get("attempts", 0) >= MAX_ATTEMPTS: continue    # retry/running but out of attempts
@@ -56,7 +56,7 @@ def unprocessed(state, files, retry_failed=False):
 def attempts_for(state, f, retry_failed=False):
     e = state.get("plans", {}).get(f["id"])
     if e is None or (e.get("mt") not in (None, f["mt"])): return 0
-    if retry_failed and e.get("status") == "failed" and e.get("reason") in ("fetch", "cap"): return 0
+    if retry_failed and e.get("status") == "failed" and e.get("reason") in ("fetch", "cap", "render"): return 0
     return e.get("attempts", 0)
 
 # ---------------- Drive ----------------

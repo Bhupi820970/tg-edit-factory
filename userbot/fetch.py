@@ -6,7 +6,8 @@ from telethon import types, functions
 from telethon.errors import ChatForwardsRestrictedError
 from telethon.helpers import add_surrogate, del_surrogate
 
-BOT = os.environ.get("FILTER_BOT", "")          # bot username (secret)
+PRIMARY_BOT = os.environ.get("PRIMARY_FILTER_BOT", "")  # primary bot username (secret)
+BOT = os.environ.get("FILTER_BOT", "")                  # fallback bot username (secret)
 MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
 MAX_PREF, MAX = 2 * 1024 ** 3, 4 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
@@ -116,10 +117,13 @@ def rank(line, year=None):
     sz = int(float(m.group(1)) * (1024 ** 3 if m.group(2).upper() == "GB" else 1024 ** 2)) if m else 0
     yr_hit = 1 if (year and str(year) in line) else 0
     pref_sz = 1 if (not sz or sz <= MAX_PREF) else 0
-    return (has_q, yr_hit, res, codec, pref_sz, sz), sz
+    eng_hit = 1 if re.search(r"\b(eng|english|dual)\b", line, re.I) else 0
+    return (has_q, yr_hit, res, eng_hit, codec, pref_sz, sz), sz
+
+NAV_BTN = re.compile(r"^(?:next|back|prev|previous|pages?\b|send\s*all|language|quality|season|episode|year|close|cancel|help|home|backup|join|updates|how\s*to)", re.I)
 
 def _result_links(m):
-    """Extract (line, url) pairs from TextUrl entities or inline URL buttons carrying start= payloads."""
+    """Extract (line, action) pairs from start= TextUrl/URL buttons OR Kakashi-style inline callback file buttons."""
     out = []
     sg = add_surrogate(m.message or "")
     for e in (m.entities or []):
@@ -127,12 +131,16 @@ def _result_links(m):
             ls = sg.rfind("\n", 0, e.offset) + 1
             le = sg.find("\n", e.offset)
             le = len(sg) if le < 0 else le
-            out.append((del_surrogate(sg[ls:le]), e.url))
-    for row in (m.buttons or []):
-        for bt in row:
+            out.append((del_surrogate(sg[ls:le]), ("url", e.url)))
+    for ri, row in enumerate(m.buttons or []):
+        for ci, bt in enumerate(row):
+            txt = (getattr(bt, "text", "") or "").strip()
             u = getattr(bt, "url", None) or ""
             if "start=" in u:
-                out.append((getattr(bt, "text", "") or "", u))
+                out.append((txt, ("url", u)))
+            elif getattr(bt, "data", None) and txt and not NAV_BTN.match(re.sub(r"^[^\w]+", "", txt)):
+                if re.search(r"\d+(?:\.\d+)?\s*(?:GB|MB)|\b(?:mkv|mp4|1080p|2160p|4k)\b", txt, re.I):
+                    out.append((txt, ("cb", (ri, ci))))
     return out
 
 def _is_searching(m):
@@ -182,13 +190,13 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
         return None
     min_sz = MIN_EP if ep is not None else MIN_MOVIE
     cands, fallback = [], []
-    for line, url in _result_links(reply):
+    for line, action in _result_links(reply):
         if BAD.search(line): continue
         if not matches(plan, line, ep, loose): continue
         k, sz = rank(line, plan.get("year"))
         if sz and not (min_sz <= sz <= MAX): continue
-        if QRE.search(line): cands.append((k, line, url, reply.id))
-        else: fallback.append((k, line, url, reply.id))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
+        if QRE.search(line): cands.append((k, line, action, reply))
+        else: fallback.append((k, line, action, reply))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
     pool = cands or fallback
     note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose)
     if not pool: log("B:c0"); return None
@@ -196,9 +204,23 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     return pool[:4]
 
 async def from_bot(c, vault, plan, ep, state):
+    bots = []
+    for b in (PRIMARY_BOT + "," + BOT).split(","):
+        b = b.strip()
+        if b and b not in bots: bots.append(b)
+    for bname in bots:
+        res = await _from_one_bot(c, vault, plan, ep, state, bname)
+        if res: return res
+        if state.get("_hit_cap"): return None
+    return None
+
+async def _from_one_bot(c, vault, plan, ep, state, bname):
     if state["dms"] >= DM_MAX:
         state["_hit_cap"] = True; log("B:cap"); return None
-    bot = await c.get_entity(BOT)
+    try:
+        bot = await c.get_entity(bname)
+    except Exception:
+        log("B:nobot"); return None
     cands = None
     for i, q in enumerate(query_variants(plan, ep)):
         if state["dms"] >= DM_MAX:
@@ -209,14 +231,27 @@ async def from_bot(c, vault, plan, ep, state):
         if cands: break
     if not cands: return None
     msg = None
-    for _, line, url, rid in cands:
+    for _, line, action, reply_msg in cands:
         note(stage="fetch", pick=line)
-        m_pay = re.search(r"start=([\w-]+)", url)
-        if not m_pay: continue
-        payload = m_pay.group(1)
-        last2 = await c.get_messages(bot, limit=1); base2 = max(rid, last2[0].id if last2 else 0)
+        last2 = await c.get_messages(bot, limit=1); base2 = max(reply_msg.id, last2[0].id if last2 else 0)
         await asyncio.sleep(random.uniform(5, 12))
-        await flood(lambda: c.send_message(bot, "/start " + payload)); log("B:st")
+        kind, val = action
+        if kind == "url":
+            m_pay = re.search(r"start=([\w-]+)", val)
+            if not m_pay: continue
+            await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
+        else:
+            ri, ci = val
+            try:
+                res = await flood(lambda: reply_msg.click(ri, ci)); log("B:cb")
+                ru = getattr(res, "url", None) or ""
+                if "start=" in ru:
+                    m_pay = re.search(r"start=([\w-]+)", ru)
+                    if m_pay:
+                        await asyncio.sleep(random.uniform(3, 7))
+                        await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
+            except Exception:
+                log("B:cbx"); continue
         end = time.time() + 120; got = None
         while time.time() < end and got is None:
             await asyncio.sleep(5)

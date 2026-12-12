@@ -12,6 +12,30 @@ def probe(p):
     v = next(s for s in j["streams"] if s["codec_type"] == "video")
     return j, int(v["width"]), int(v["height"])
 
+_AMAP_CACHE = {}
+def eng_audio_map(p):
+    """Pick English audio stream if present (avoids Hindi/Japanese track 0 on dual-audio files), else 0:a:0."""
+    if p in _AMAP_CACHE: return _AMAP_CACHE[p]
+    try:
+        j = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-select_streams", "a", "-of", "json", p]))
+        ast = j.get("streams") or []
+        def score(st):
+            tags = {k.lower(): str(v).lower() for k, v in (st.get("tags") or {}).items()}
+            lang = tags.get("language", "")
+            title = tags.get("title", "")
+            is_eng = lang in ("eng", "en", "english") or ("eng" in title)
+            bad_t = any(w in title for w in ("commentary", "descriptive", "director", "audio description"))
+            return (1 if (is_eng and not bad_t) else 0, 1 if is_eng else 0, -int(st.get("index", 0)))
+        if ast:
+            best = max(ast, key=score)
+            if score(best)[1] == 1:
+                _AMAP_CACHE[p] = f"0:{best['index']}"
+                return _AMAP_CACHE[p]
+    except Exception:
+        pass
+    _AMAP_CACHE[p] = "0:a:0"
+    return "0:a:0"
+
 def ts(s):
     m = re.fullmatch(r"\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?\s*", s)
     if not m: return None
@@ -57,7 +81,7 @@ def opensubs(plan, out):
 def whisper(src, out):
     from faster_whisper import WhisperModel
     wav = os.path.join(WORK, "a.wav")
-    run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:a:0", "-ac", "1", "-ar", "16000", wav])
+    run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", eng_audio_map(src), "-ac", "1", "-ar", "16000", wav])
     m = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
     import soundfile as sf
     arr, _sr = sf.read(wav, dtype="float32")

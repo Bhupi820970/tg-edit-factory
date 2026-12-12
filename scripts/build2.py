@@ -21,7 +21,8 @@ def layout_for(mode, aspect=16 / 9, bar=0):
 
 # ---------------- audio / whisper ----------------
 def pcm(src, start, dur, sr=16000, ch=1, af=None):
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0, start):.3f}", "-i", src, "-t", f"{dur:.3f}", "-map", "0:a:0", "-vn"]
+    amap = R.eng_audio_map(src)
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0, start):.3f}", "-i", src, "-t", f"{dur:.3f}", "-map", amap, "-vn"]
     if af: cmd += ["-af", af]
     cmd += ["-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"]
     a = np.frombuffer(subprocess.run(cmd, capture_output=True, timeout=300).stdout, np.float32)
@@ -104,18 +105,25 @@ def find_seq(exp, ws, last=False, lo=0):
 # ---------------- subtitle matching ----------------
 def sub_cands(L, text, ap, win=240):
     from rapidfuzz import fuzz
-    c = norm(text); out = {}
-    for i, (a, b, t) in enumerate(L):
-        if ap is not None and not (ap - win <= a <= ap + win): continue
-        for k in (1, 2):
-            if i + k > len(L): break
-            if k == 2 and L[i + 1][0] - L[i][1] > 2.5: continue
-            txt = norm(" ".join(x[2] for x in L[i:i + k]))
-            sc = fuzz.ratio(c, txt)
-            if len(txt) > len(c) and len(c) >= 6: sc = max(sc, fuzz.partial_ratio(c, txt) - 3)
-            key = (i, i + k - 1)
-            if sc >= 80 and sc > out.get(key, 0): out[key] = sc
-    return [(sc, a, b) for (a, b), sc in out.items()]
+    c = norm(text)
+    if not c: return []
+    def _scan(use_win):
+        out = {}
+        for i, (a, b, t) in enumerate(L):
+            if use_win is not None and ap is not None and not (ap - use_win <= a <= ap + use_win): continue
+            for k in (1, 2, 3):
+                if i + k > len(L): break
+                if k > 1 and L[i + k - 1][0] - L[i + k - 2][1] > 3.0: break
+                txt = norm(" ".join(x[2] for x in L[i:i + k]))
+                sc = fuzz.ratio(c, txt)
+                if len(txt) > len(c) and len(c) >= 6: sc = max(sc, fuzz.partial_ratio(c, txt) - 3)
+                key = (i, i + k - 1)
+                if sc >= 72 and sc > out.get(key, 0): out[key] = sc
+        return [(sc, a, b) for (a, b), sc in out.items()]
+    res = _scan(win)
+    if not res and win is not None and ap is not None:
+        res = _scan(None)   # fallback: search full movie subtitles if approx_time was off
+    return res
 
 def closest_lines(L, text, ap, n=3, win=240):
     from rapidfuzz import fuzz
@@ -162,10 +170,10 @@ def transcript_match(src, start_txt, end_txt, ap, pad, cap):
         ws = vwords(src, ap - r, ap + r)
         best = None
         for rs, i0, _ in seq_scores(es, ws, 0, len(ws)):
-            if rs < 0.8: continue
+            if rs < 0.68: continue
             hi = max([q for q in range(i0, len(ws)) if ws[q][0] <= ws[i0][0] + cap + 1] or [i0]) + 1
             if end_txt:
-                ends = [e for e in seq_scores(ee, ws, i0, hi) if e[0] >= 0.8 and e[2] is not None and e[2] >= i0]
+                ends = [e for e in seq_scores(ee, ws, i0, hi) if e[0] >= 0.68 and e[2] is not None and e[2] >= i0]
                 if not ends: continue
                 re_, _, j1 = max(ends, key=lambda e: (e[0], e[2]))
             else:
@@ -206,15 +214,15 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             else:
                 re_, j1 = rs, find_seq(es, ws)[2]
             tried.append({"s1": round(s1), "s2": round(s2), "t": round(L[a1][0], 1), "wv_s": round(rs, 2), "wv_e": round(re_, 2)})
-            ok = rs >= 0.6 and re_ >= 0.6 and i0 is not None and j1 is not None and j1 >= i0
+            ok = rs >= 0.55 and re_ >= 0.55 and i0 is not None and j1 is not None and j1 >= i0
             if ok:
                 st = t0 + ws[i0][0] - float(pad[0]); en = t0 + ws[j1][1] + float(pad[-1])
                 if en - st > cap: en = st + cap
                 heard = " ".join(w[2] for w in ws if t0 + w[0] >= st - 0.05 and t0 + w[1] <= en + 0.05)
                 return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
                         "tried": tried, "verified": True, "method": "subtitle+vocals", "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": heard[:300]}
-            if unv is None and s1 >= 95 and s2 >= 95:
-                st = L[a1][0] - float(pad[0]); en = L[b2][1] + float(pad[-1])
+            if unv is None and s1 >= 78 and s2 >= 78:
+                st = max(0.0, L[a1][0] - float(pad[0])); en = L[b2][1] + float(pad[-1])
                 if en - st > cap: en = st + cap
                 unv = {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
                        "cues": cue_times(L, a1, b2, st), "verified": False, "unverified": True, "method": "subtitle_only",
@@ -225,6 +233,16 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
     extra = {"tried": tried, "closest_start": closest_lines(L, start_txt, ap), "closest_end": closest_lines(L, end_txt, ap) if end_txt else None}
     if tm:
         tm.update(extra); return tm
+    if S:   # fallback: start dialogue matched cleanly in subtitles even if end line was paraphrased
+        S_best = sorted(S, key=lambda x: (-x[0], abs(L[x[1]][0] - ap) if ap is not None else 0))[0]
+        if S_best[0] >= 75:
+            a1, b2 = S_best[1], S_best[2]
+            lim = min(cap, 10.0)
+            while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim: b2 += 1
+            st = max(0.0, L[a1][0] - float(pad[0])); en = min(st + cap, L[b2][1] + float(pad[-1]))
+            return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st),
+                    "verified": False, "unverified": True, "method": "subtitle_start_only",
+                    "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": "", **extra}
     return {"verified": False, "npairs": len(pairs), **extra}
 
 def align(caption, ws, dur):
