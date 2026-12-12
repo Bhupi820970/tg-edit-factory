@@ -13,11 +13,15 @@ QA = {"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}}
 
 # ---------------- layout ----------------
 def layout_for(mode, aspect=16 / 9, bar=0):
-    """fullscreen (zoom_crop): whole 2160x3840 canvas is video. landscape: full-width 16:9, centred vertically."""
+    """Skywalker whitebar_layout geometry on 2160x3840 canvas: uncropped plate centered, hook bar flush on top."""
+    bar = int(bar) + (int(bar) % 2)
     if mode == "zoom_crop":
         return {"bw": CW, "bh": CH - bar, "bx": 0, "by": bar, "full": True, "bar": bar}
-    bh = int(round(CW / aspect / 2)) * 2
-    return {"bw": CW, "bh": bh, "bx": 0, "by": (CH - bh) // 4 * 2, "full": False, "bar": 0}
+    region_h = CH - bar
+    bh = min(region_h, max(2, int(round(CW / max(0.5, float(aspect)) / 2)) * 2))
+    by = ((CH - bh) // 2) // 2 * 2
+    by = max(bar, min(CH - bh, by))
+    return {"bw": CW, "bh": bh, "bx": 0, "by": by, "full": False, "bar": bar}
 
 # ---------------- audio / whisper ----------------
 def pcm(src, start, dur, sr=16000, ch=1, af=None):
@@ -405,8 +409,8 @@ def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag,
                          "cut_faces": cut_n, "map": (0, 1.0, 0, 0), "samples": mapped})
         else:
             sc = max(bw / cw, bh / ch)
-            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=increase,"
-                  f"crop={bw}:{bh},setsar=1,unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
+                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
             mapped = [(t, [(f[0] * sc, f[1] * sc, f[2] * sc, f[3] * sc) for f in ff]) for t, ff in sm]
             info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "landscape", "faces": sum(len(ff) for _, ff in sm), "cut_faces": 0,
                          "map": (0, 1.0, 0, 0), "samples": mapped})
@@ -503,7 +507,12 @@ def build(srcs, song, plan, cat_entry, out_path):
     if th and th.get("text"):
         import top_hook
         hook_png, _hx, _hy, hh = top_hook.make_box(th["text"], th.get("style") or "white_box_above_video", 0, 0, CW, os.path.join(WORK, "tophook.png"), gap=0, y_abs=0)
-    L = layout_for(mode, 16 / 9, bar=hh if mode == "zoom_crop" else 0); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
+    # Measure true uncropped source aspect (Skywalker geometry: never crop or stretch the picture)
+    k0, _s0, m0 = clips[0]
+    _info0, sw0, sh0 = infos[k0]
+    cw0, ch0, _cx0, _cy0 = content_rect(srcs[k0], m0["st"], min(4.0, max(0.5, m0["en"] - m0["st"])), sw0, sh0)
+    src_aspect = cw0 / max(1.0, float(ch0))
+    L = layout_for(mode, src_aspect, bar=hh); bw, bh, bx, by = L["bw"], L["bh"], L["bx"], L["by"]
     QA["layout"].update({"box": [bx, by, bw, bh]})
     # ---- timeline plan: Gemini decides order/number of dialogue clips and whether there is a montage
     MAX_TOTAL = 90.0
@@ -709,13 +718,13 @@ def build(srcs, song, plan, cat_entry, out_path):
     zw, zh = int(bw * 1.07) // 2 * 2, int(bh * 1.07) // 2 * 2
     boxfx = "[0:v]split=2[bx0][v2];"   # clean cuts only (no bounce/shake/glitch)
     boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
-    bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:3,eq=brightness=-0.22:saturation=0.75,scale={CW}:{CH},setsar=1[bg];"
+    bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=24:3,eq=brightness=-0.14:saturation=0.80:contrast=0.95,scale={CW}:{CH},setsar=1[bg];"
           if (plan.get("background") or "blur") != "black_strict" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +
-          f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,fps={FPS},format=yuv420p[vout];"
+          f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,setdar=9/16,fps={FPS},format=yuv420p[vout];"
           f"[1:a]alimiter=limit=0.95[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
-         "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
+         "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
          "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
     log("X:ok"); os.remove(tl); os.remove(wav)

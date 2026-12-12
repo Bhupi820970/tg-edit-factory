@@ -134,8 +134,12 @@ def push_state():
     if git("diff", "--cached", "--quiet").returncode != 0:
         git("commit", "-qm", "state")
         for _ in range(3):
-            git("pull", "-q", "--rebase")
-            if git("push", "-q").returncode == 0: return
+            if git("pull", "-q", "--rebase", "origin", "main").returncode != 0:
+                git("rebase", "--abort")
+                git("fetch", "-q", "origin", "main")
+                git("reset", "--soft", "origin/main")
+                git("commit", "-qm", "state")
+            if git("push", "-q", "origin", "HEAD:main").returncode == 0: return
         log("Q:pushfail")
 
 def mark(fid, **kw):
