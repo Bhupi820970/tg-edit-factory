@@ -1,7 +1,7 @@
 name: intake
 on:
   schedule:
-    - cron: "3,13,23,33,43,53 * * * *"   # every ~10 min: cheap check first, worker only if a new plan exists
+    - cron: "5,25,45 * * * *"            # every 20 min (reliable on GitHub Actions without throttling)
   workflow_dispatch:
     inputs:
       plan_blob:

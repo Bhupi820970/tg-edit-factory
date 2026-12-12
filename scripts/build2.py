@@ -239,7 +239,7 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
         tm.update(extra); return tm
     if S:   # fallback: start dialogue matched cleanly in subtitles even if end line was paraphrased
         S_best = sorted(S, key=lambda x: (-x[0], abs(L[x[1]][0] - ap) if ap is not None else 0))[0]
-        if S_best[0] >= 75:
+        if S_best[0] >= 62:
             a1, b2 = S_best[1], S_best[2]
             lim = min(cap, 10.0)
             while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim: b2 += 1
@@ -247,6 +247,12 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st),
                     "verified": False, "unverified": True, "method": "subtitle_start_only",
                     "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": "", **extra}
+    if ap is not None:
+        st = max(0.0, float(ap) - float(pad[0])); dur_fb = min(cap, 9.0); en = st + dur_fb
+        ws_fb = words_of(vocals(src, st, dur_fb))
+        return {"st": st, "en": en, "ws": ws_fb, "caption": [w[2].raw for w in ws_fb],
+                "verified": False, "unverified": True, "method": "approx_time_whisper",
+                "matched": "", "heard": " ".join(w[2] for w in ws_fb)[:300], **extra}
     return {"verified": False, "npairs": len(pairs), **extra}
 
 def align(caption, ws, dur):
@@ -472,7 +478,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     infos, subs = {}, {}
     for k, p in srcs.items():
         info, w, h = R.probe(p)
-        if not (h >= 1080 or w >= 1920): log("Q:low"); raise RuntimeError("low res")
+        if not (h >= 700 or w >= 1200): log("Q:low"); raise RuntimeError("low res")
         infos[k] = (info, w, h)
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))

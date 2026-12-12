@@ -11,8 +11,8 @@ BOT = os.environ.get("FILTER_BOT", "")                  # fallback bot username 
 MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
 MAX_PREF, MAX = 2 * 1024 ** 3, 4 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
-BAD = re.compile(r"\b(cam|hdcam|camrip|hdts|ts|telesync|sample|trailer|screener|scr|dvdrip|hdrip|360p|480p|540p|560p|576p|720p)\b", re.I)
-DM_MAX, JOIN_MAX = 25, 6
+BAD = re.compile(r"\b(cam|hdcam|camrip|hdts|ts|telesync|sample|trailer|screener|scr|dvdrip|360p|480p|540p|560p|576p)\b", re.I)
+DM_MAX, JOIN_MAX = 60, 12
 
 def ep_tag(plan, ep):
     return f"S{int(plan.get('season') or 1):02d}E{int(ep):02d}"
@@ -29,7 +29,14 @@ def _is_1080_ok(vi):
     if not vi: return False
     if BAD.search((vi.get("name") or "") + " " + (vi.get("caption") or "")): return False
     w, h = vi.get("w") or 0, vi.get("h") or 0
-    if (w or h) and not (h >= 1080 or w >= 1920): return False
+    if (w or h) and not (h >= 1000 or w >= 1800): return False
+    return True
+
+def _is_hd_ok(vi):
+    if not vi: return False
+    if BAD.search((vi.get("name") or "") + " " + (vi.get("caption") or "")): return False
+    w, h = vi.get("w") or 0, vi.get("h") or 0
+    if (w or h) and not (h >= 700 or w >= 1200): return False
     return True
 
 NOISE = re.compile(r"\b(movie|film|full|hd|uhd|4k|1080p|2160p|720p|hindi|dubbed|dual audio|english|subbed|download|watch|official|chapter|part|the|a|an|of|and)\b", re.I)
@@ -213,11 +220,12 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
         if sz and not (min_sz <= sz <= MAX): continue
         if QRE.search(line): cands.append((k, line, action, reply))
         else: fallback.append((k, line, action, reply))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
-    pool = cands or fallback
+    cands.sort(key=lambda x: x[0], reverse=True)
+    fallback.sort(key=lambda x: x[0], reverse=True)
+    pool = cands + fallback
     note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose)
     if not pool: log("B:c0"); return None
-    pool.sort(key=lambda x: x[0], reverse=True)
-    return pool[:4]
+    return pool[:6]
 
 async def from_bot(c, vault, plan, ep, state):
     # Strictly use Kakashi (PRIMARY_BOT) when configured; never fall back to old Hindi bot
@@ -245,7 +253,7 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
         cands = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
         if cands: break
     if not cands: return None
-    msg = None
+    msg = None; best_hd = None
     for _, line, action, reply_msg in cands:
         note(stage="fetch", pick=line)
         last2 = await c.get_messages(bot, limit=1); base2 = max(reply_msg.id, last2[0].id if last2 else 0)
@@ -274,9 +282,12 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
                 if not m.out and vinfo(m): got = m; break
         if got is None: log("B:nofile"); continue
         vi = vinfo(got)
-        if not _is_1080_ok(vi):
-            log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")}); continue
-        msg = got; break
+        if _is_1080_ok(vi):
+            msg = got; break
+        if _is_hd_ok(vi) and best_hd is None:
+            best_hd = got
+        log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")})
+    if msg is None: msg = best_hd
     if msg is None: return None
     await nap()
     try:
