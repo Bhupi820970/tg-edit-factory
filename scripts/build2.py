@@ -578,7 +578,8 @@ def build(srcs, song, plan, cat_entry, out_path):
             info = box_segment(srcs[k], m["st"], d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"d{i}", push=s.get("push_in") is not False)
             segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
             QA["faces"][f"block{s['order']}"] = [{"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info]
-            caps, n_interp = align(m["caption"], m["ws"], d)
+            ws_clip = m["ws"] if m.get("ws") else words_of(vocals(srcs[k], m["st"], d))
+            caps, n_interp = align(m["caption"], ws_clip, d)
             tsrc = "vocals"
             if m.get("unverified") and (not caps or n_interp / max(1, len(m["caption"])) > 0.4):
                 caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]; tsrc = "subtitle_cues"
@@ -596,7 +597,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                 if d < 0.2: continue
                 k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
                 p = os.path.join(WORK, f"m{j}.mp4")
-                info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=("speed_ramp" in effects and j % 3 == 1 and d >= 0.45))
+                info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=False)
                 segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
                 QA["faces"].setdefault("montage", []).extend({"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info)
                 tpos += d
@@ -706,15 +707,12 @@ def build(srcs, song, plan, cat_entry, out_path):
     zen = "+".join(f"between(t,{b:.3f},{b + 0.16:.3f})" for b in fx) or "0"
     fl = "+".join(f"between(t,{b:.3f},{b + 0.07:.3f})" for b in (fx if "beat_flash" in effects else []) + flashes) or "0"
     zw, zh = int(bw * 1.07) // 2 * 2, int(bh * 1.07) // 2 * 2
-    if "zoom_on_beat" in effects and fx:
-        boxfx = (f"[0:v]split=3[v0][v1][v2];[v1]scale={zw}:{zh}[vz];[v0][vz]overlay=x='-{(zw - bw) // 2}+14*sin(90*t)':y='-{(zh - bh) // 2}+10*cos(77*t)':enable='{zen}'[bx0];")
-    else:
-        boxfx = "[0:v]split=2[bx0][v2];"
+    boxfx = "[0:v]split=2[bx0][v2];"   # clean cuts only (no bounce/shake/glitch)
     boxfx += f"[bx0]drawbox=c=white@0.35:t=fill:enable='{fl}'[box];"
     bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=20:3,eq=brightness=-0.22:saturation=0.75,scale={CW}:{CH},setsar=1[bg];"
-          if (plan.get("background") or "black") != "black" else f"[v2]scale={CW}:{CH},drawbox=c=black:t=fill[bg];")
+          if (plan.get("background") or "blur") != "black_strict" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +
-          f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,fps={FPS},format=yuv420p[vout];"
+          f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,fps={FPS},format=yuv420p[vout];"
           f"[1:a]alimiter=limit=0.95[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
          "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",

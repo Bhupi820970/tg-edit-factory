@@ -120,6 +120,13 @@ def rank(line, year=None):
     eng_hit = 1 if re.search(r"\b(eng|english|dual)\b", line, re.I) else 0
     return (has_q, yr_hit, res, eng_hit, codec, pref_sz, sz), sz
 
+HINDI_ONLY = re.compile(r"\b(hindi|hin|tamil|tam|telugu|tel|malayalam|kannada|punjabi|bengali|bhojpuri|urdu)\b", re.I)
+ENG_TAG = re.compile(r"\b(eng|english|dual)\b", re.I)
+
+def _is_hindi_only(text):
+    t = text or ""
+    return bool(HINDI_ONLY.search(t)) and not bool(ENG_TAG.search(t))
+
 NAV_BTN = re.compile(r"^(?:next|back|prev|previous|pages?\b|send\s*all|language|quality|season|episode|year|close|cancel|help|home|backup|join|updates|how\s*to)", re.I)
 
 def _result_links(m):
@@ -153,11 +160,20 @@ def _is_not_found(m):
 
 async def from_vault(c, vault, plan, ep, state):
     key = norm(plan["title"]) + "|" + str(plan.get("year") or "") + "|" + (ep_tag(plan, ep) if ep is not None else "")
+    if state.get("vault_ver") != 2:
+        state["vault_index"] = {}
+        state["vault_ver"] = 2
     idx = state.setdefault("vault_index", {})
-    if key in idx: return idx[key], key
+    eng_ids = set(state.get("vault_eng_ids") or [])
+    if key in idx and idx[key] in eng_ids:
+        return idx[key], key
     async for m in c.iter_messages(vault, limit=300):
         i = vinfo(m)
-        if i and matches(plan, i["name"] + " " + i["caption"], ep, loose=True):
+        if not i: continue
+        lbl = i["name"] + " " + i["caption"]
+        if _is_hindi_only(lbl): continue
+        if m.id not in eng_ids and not ENG_TAG.search(lbl): continue
+        if matches(plan, lbl, ep, loose=True):
             idx[key] = m.id; return m.id, key
     return None, key
 
@@ -191,7 +207,7 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     min_sz = MIN_EP if ep is not None else MIN_MOVIE
     cands, fallback = [], []
     for line, action in _result_links(reply):
-        if BAD.search(line): continue
+        if BAD.search(line) or _is_hindi_only(line): continue
         if not matches(plan, line, ep, loose): continue
         k, sz = rank(line, plan.get("year"))
         if sz and not (min_sz <= sz <= MAX): continue
@@ -204,10 +220,9 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     return pool[:4]
 
 async def from_bot(c, vault, plan, ep, state):
-    bots = []
-    for b in (PRIMARY_BOT + "," + BOT).split(","):
-        b = b.strip()
-        if b and b not in bots: bots.append(b)
+    # Strictly use Kakashi (PRIMARY_BOT) when configured; never fall back to old Hindi bot
+    src_bots = PRIMARY_BOT if PRIMARY_BOT.strip() else BOT
+    bots = [b.strip() for b in src_bots.split(",") if b.strip()]
     for bname in bots:
         res = await _from_one_bot(c, vault, plan, ep, state, bname)
         if res: return res
@@ -286,7 +301,11 @@ async def main():
         if mid: log("V:hit")
         else:
             log("V:miss"); mid = await from_bot(c, vault, plan, ep, state)
-            if mid: state["vault_index"][key] = mid
+            if mid:
+                state["vault_index"][key] = mid
+                eng_ids = set(state.get("vault_eng_ids") or [])
+                eng_ids.add(mid)
+                state["vault_eng_ids"] = sorted(eng_ids)[-500:]
         if not mid:
             hit_cap = bool(state.pop("_hit_cap", False))
             save_enc("data/state.enc", state)

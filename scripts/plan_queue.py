@@ -16,10 +16,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def log(c): print(c, flush=True)
 
 # ---------------- pure logic (unit-testable) ----------------
+SKIP_NAMES = ("readme", "catalog", "music", "songs", "example", "template", "prompt", "notes", "instructions")
 def wanted(name, mime):
-    n = (name or "").lower()
-    if not n.startswith("plan_"): return False
-    return n.endswith(".json") or mime in ("application/vnd.google-apps.document", "text/plain")
+    n = (name or "").strip().lower()
+    if not n or n.startswith("."): return False
+    if any(n.startswith(x) for x in SKIP_NAMES): return False
+    return n.endswith(".json") or mime in ("application/vnd.google-apps.document", "text/plain", "application/json")
 
 def migrate(state, files):
     """First run on the new schema: old 'processed' id list -> done; older leftovers (never picked by the old newest-first
