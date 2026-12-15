@@ -1,6 +1,9 @@
 name: sky-tg-login
 on:
   workflow_dispatch:
+    inputs:
+      targets: { description: "comma list of repos that get this session", required: false, default: "Bhupi820970/skywalker-shorts" }
+      device: { description: "device name shown in Telegram", required: false, default: "Skywalker" }
 permissions:
   contents: read
 jobs:
@@ -22,6 +25,8 @@ jobs:
           FILTER_BOT: ${{ secrets.FILTER_BOT }}
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO: ${{ github.repository }}
+          TARGETS: ${{ inputs.targets }}
+          DEVICE: ${{ inputs.device }}
         run: |
           echo "::add-mask::$TG_API_ID"; echo "::add-mask::$TG_API_HASH"; echo "::add-mask::$TG_PHONE"
           python -u scripts/sky_tg_login.py
