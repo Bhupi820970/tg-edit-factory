@@ -1,0 +1,25 @@
+name: tg-organize
+on:
+  workflow_dispatch:
+    inputs:
+      admin_user: { description: "second admin username", required: false, default: "" }
+permissions:
+  contents: read
+jobs:
+  org:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: { group: telegram, cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.11" }
+      - run: pip install -q telethon pynacl
+      - name: Organize
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+          ADMIN_USER: ${{ inputs.admin_user }}
+        run: python -u scripts/tg_organize.py
