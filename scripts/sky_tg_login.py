@@ -3,7 +3,7 @@ as encrypted secrets in Bhupi820970/skywalker-shorts. Does not touch this repo's
 import os, re, sys, json, base64, asyncio, urllib.request, urllib.error
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError
 from nacl import public, encoding
 
 API_ID = int(os.environ["TG_API_ID"]); API_HASH = os.environ["TG_API_HASH"]
@@ -47,17 +47,23 @@ async def main():
     await c.connect()
     sent = await c.send_code_request(PHONE)
     print("CODE_SENT", flush=True)
-    code = None
-    for _ in range(168):
-        code = read_code()
-        if code: break
-        await asyncio.sleep(5)
-    if not code: print("TIMEOUT_NO_CODE"); sys.exit(1)
-    print("::add-mask::" + code)
-    try:
-        await c.sign_in(PHONE, code, phone_code_hash=sent.phone_code_hash)
-    except SessionPasswordNeededError:
-        print("NEED_2FA"); gh("DELETE", f"/repos/{REPO}/actions/variables/SKY_TG_CODE"); sys.exit(1)
+    done = False
+    for attempt in range(3):
+        code = None
+        for _ in range(168):
+            code = read_code()
+            if code: break
+            await asyncio.sleep(5)
+        if not code: print("TIMEOUT_NO_CODE"); sys.exit(1)
+        print("::add-mask::" + code)
+        gh("DELETE", f"/repos/{REPO}/actions/variables/SKY_TG_CODE")
+        try:
+            await c.sign_in(PHONE, code, phone_code_hash=sent.phone_code_hash); done = True; break
+        except PhoneCodeInvalidError:
+            print("CODE_INVALID_RETRY", attempt, flush=True)
+        except SessionPasswordNeededError:
+            print("NEED_2FA"); sys.exit(1)
+    if not done: print("CODE_FAILED"); sys.exit(1)
     s = c.session.save(); print("::add-mask::" + s)
     save_secret("TG_SESSION", s)
     gh("DELETE", f"/repos/{REPO}/actions/variables/SKY_TG_CODE")
