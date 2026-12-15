@@ -12,7 +12,8 @@ def ytdl(q, out):
     return f[0] if f else None, r.stderr[-300:]
 
 async def main():
-    items = json.loads(dec_bytes(os.environ["LIST_BLOB"].encode()))
+    b = os.environ["LIST_BLOB"].strip()
+    items = json.loads(b) if b.startswith("[") else json.loads(dec_bytes(b.encode()))
     cat = load_enc("data/songs_catalog.enc", {"songs": []})
     have = {norm_n(s["name"]) for s in cat["songs"]}
     os.makedirs("songs_dl", exist_ok=True)
