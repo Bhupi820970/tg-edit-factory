@@ -8,7 +8,8 @@ from nacl import public, encoding
 
 API_ID = int(os.environ["TG_API_ID"]); API_HASH = os.environ["TG_API_HASH"]
 PHONE = os.environ["TG_PHONE"]; PAT = os.environ["GH_PAT"]; REPO = os.environ["REPO"]
-TARGET = "Bhupi820970/skywalker-shorts"
+TARGETS = [t.strip() for t in os.environ.get("TARGETS", "Bhupi820970/skywalker-shorts").split(",") if t.strip()]
+DEVICE = os.environ.get("DEVICE") or "Skywalker"
 API = "https://api.github.com"
 
 def gh(method, path, body=None):
@@ -30,20 +31,24 @@ def read_code():
     return None
 
 def save_secret(name, value):
+    for t in TARGETS: save_one(t, name, value)
+
+def save_one(TARGET, name, value):
     st, k = gh("GET", f"/repos/{TARGET}/actions/secrets/public-key")
     assert st == 200, f"public key fetch failed {st}"
     pk = public.PublicKey(k["key"].encode(), encoding.Base64Encoder())
     enc = base64.b64encode(public.SealedBox(pk).encrypt(value.encode())).decode()
     st, _ = gh("PUT", f"/repos/{TARGET}/actions/secrets/{name}", {"encrypted_value": enc, "key_id": k["key_id"]})
     assert st in (201, 204), f"secret save failed {st}"
-    print("SAVED", name, flush=True)
+    print("SAVED", name, TARGET.split("/")[-1], flush=True)
 
 async def main():
-    st, _ = gh("GET", f"/repos/{TARGET}/actions/secrets/public-key")
-    if st != 200: print("NO_TARGET_ACCESS", st); sys.exit(1)
+    for t in TARGETS:
+        st, _ = gh("GET", f"/repos/{t}/actions/secrets/public-key")
+        if st != 200: print("NO_TARGET_ACCESS", t, st); sys.exit(1)
     for n in ("TG_API_ID", "TG_API_HASH", "PRIMARY_FILTER_BOT", "FILTER_BOT"):
         if os.environ.get(n): save_secret(n, os.environ[n])
-    c = TelegramClient(StringSession(), API_ID, API_HASH, device_model="Skywalker", app_version="1.0")
+    c = TelegramClient(StringSession(), API_ID, API_HASH, device_model=DEVICE, app_version="1.0")
     await c.connect()
     sent = await c.send_code_request(PHONE)
     print("CODE_SENT", flush=True)
