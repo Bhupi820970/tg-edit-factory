@@ -1,0 +1,585 @@
+{
+ "name": "aura_farmer",
+ "ref": "ody",
+ "size": [
+  1080,
+  1200
+ ],
+ "duration": 36.6,
+ "about": "Epic hero dialogue with mixed 3D/neon word art per line, quote header bar, kneel 'MY LORD' -> heavy drop montage with flashes and whip blur -> MADE BY logo outro",
+ "song": {
+  "title": "FUNK POWER (Ultra Slowed)",
+  "artist": "yatashi & LLOYDS PH",
+  "speed": "ultra_slowed"
+ },
+ "font": "Montserrat",
+ "cap_size": 30,
+ "title_bar": {
+  "text": "\"Aurafarmer of The Odyssey\"",
+  "font": "Montserrat",
+  "h": 0.072
+ },
+ "grade": {
+  "contrast": 1.2,
+  "saturation": 0.95,
+  "brightness": -0.03,
+  "vignette": true,
+  "tint": "teal_orange"
+ },
+ "push_in": 0,
+ "montage_from": 18.9,
+ "montage_fx": {},
+ "shots": [
+  {
+   "t0": 0,
+   "t1": 1.03,
+   "ts": 5214.96,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 1.03,
+   "t1": 2.0,
+   "ts": 5219.52,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 2.0,
+   "t1": 2.67,
+   "ts": 5220.49,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 2.67,
+   "t1": 4.2,
+   "ts": 5220.5,
+   "win": 30,
+   "src": "main"
+  },
+  {
+   "t0": 4.2,
+   "t1": 5.07,
+   "ts": 5222.0,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 5.07,
+   "t1": 7.05,
+   "ts": 5222.2,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 7.05,
+   "t1": 8.0,
+   "ts": 5149.9,
+   "win": 30,
+   "src": "main"
+  },
+  {
+   "t0": 8.0,
+   "t1": 10.4,
+   "ts": 5150.8,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 10.4,
+   "t1": 12.42,
+   "ts": 5153.08,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 12.42,
+   "t1": 15.4,
+   "ts": 5155.1,
+   "win": 30,
+   "src": "main"
+  },
+  {
+   "t0": 15.4,
+   "t1": 17.4,
+   "ts": 5203.17,
+   "win": 15,
+   "src": "main"
+  },
+  {
+   "t0": 17.4,
+   "t1": 18.9,
+   "ts": 5205.2,
+   "win": 30,
+   "src": "main"
+  },
+  {
+   "t0": 18.9,
+   "t1": 22.9,
+   "ts": 1710.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 22.9,
+   "t1": 24.9,
+   "ts": 367.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 24.9,
+   "t1": 26.87,
+   "ts": 5262.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 26.87,
+   "t1": 29.2,
+   "ts": 860.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 29.2,
+   "t1": 30.48,
+   "ts": 915.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 30.48,
+   "t1": 31.5,
+   "ts": 1180.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 31.5,
+   "t1": 33.0,
+   "ts": 1270.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 33.0,
+   "t1": 34.23,
+   "ts": 2535.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 34.23,
+   "t1": 34.85,
+   "ts": 2810.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 34.85,
+   "t1": 35.18,
+   "ts": 965.0,
+   "win": 60,
+   "src": "main"
+  },
+  {
+   "t0": 35.18,
+   "t1": 36.6
+  }
+ ],
+ "flash_at": [],
+ "outro": {
+  "t0": 35.18,
+  "style": "neon_madeby",
+  "text": "MADE BY\\NSKYWALKER",
+  "color": "#5FC8FF"
+ },
+ "captions": [
+  {
+   "t0": 0.0,
+   "t1": 1.0,
+   "y": 0.55,
+   "reveal": "none",
+   "lines": [
+    {
+     "text": "ODYSSEUS",
+     "size": 2.0,
+     "color": "#FF8A1F",
+     "glow": "#FF8A1F",
+     "font": "Anton"
+    }
+   ]
+  },
+  {
+   "t0": 1.0,
+   "t1": 2.0,
+   "y": 0.3,
+   "reveal": "none",
+   "lines": [
+    {
+     "text": "WE WON THE WAR",
+     "size": 1.9,
+     "color": "#FFFFFF",
+     "glow": "#FFFFFF",
+     "font": "Anton"
+    }
+   ]
+  },
+  {
+   "t0": 2.0,
+   "t1": 2.67,
+   "y": 0.62,
+   "reveal": "word",
+   "lines": [
+    {
+     "text": "You Headed",
+     "size": 1.0,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": null
+    },
+    {
+     "text": "FOR HOME",
+     "size": 1.3,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": null
+    }
+   ]
+  },
+  {
+   "t0": 4.0,
+   "t1": 5.9,
+   "y": 0.52,
+   "reveal": "none",
+   "lines": [
+    {
+     "text": "Odysseus",
+     "size": 2.0,
+     "color": "#F2C14E",
+     "glow": "#F2C14E",
+     "font": "Playfair Display"
+    }
+   ]
+  },
+  {
+   "t0": 5.9,
+   "t1": 8.0,
+   "y": 0.62,
+   "reveal": "word",
+   "lines": [
+    {
+     "text": "Most Brilliant of",
+     "size": 0.8,
+     "color": "#57FF6A",
+     "glow": "#57FF6A",
+     "font": null
+    },
+    {
+     "text": "- ALL MY GENERALS -",
+     "size": 1.15,
+     "color": "#FFFFFF",
+     "glow": "#57FF6A",
+     "font": null
+    }
+   ]
+  },
+  {
+   "t0": 8.3,
+   "t1": 9.4,
+   "y": 0.62,
+   "reveal": "word",
+   "lines": [
+    {
+     "text": "TALK TO",
+     "size": 0.7,
+     "color": "#FFFFFF",
+     "glow": "#FFFFFF",
+     "font": null
+    },
+    {
+     "text": "AGAMEMNON",
+     "size": 1.6,
+     "color": "#FF2A2A",
+     "glow": "#FF2A2A",
+     "font": "Anton"
+    }
+   ]
+  },
+  {
+   "t0": 9.4,
+   "t1": 10.9,
+   "y": 0.62,
+   "reveal": "word",
+   "lines": [
+    {
+     "text": "ABOUT",
+     "size": 0.9,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": null
+    },
+    {
+     "text": "HOMECOMINGS...",
+     "size": 1.3,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": null
+    }
+   ]
+  },
+  {
+   "t0": 10.9,
+   "t1": 13.4,
+   "y": 0.62,
+   "reveal": "word",
+   "lines": [
+    {
+     "text": "Wait.. Agamemnon is here?",
+     "size": 0.85,
+     "color": "#57FF6A",
+     "glow": "#57FF6A",
+     "font": null
+    }
+   ]
+  },
+  {
+   "t0": 15.5,
+   "t1": 18.0,
+   "y": 0.62,
+   "reveal": "line",
+   "lines": [
+    {
+     "text": "MY",
+     "size": 2.2,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": "Archivo Black"
+    },
+    {
+     "text": "LORD",
+     "size": 2.2,
+     "color": "#5FC8FF",
+     "glow": "#5FC8FF",
+     "font": "Archivo Black"
+    }
+   ]
+  }
+ ],
+ "speech_captions": [
+  {
+   "text": "ODYSSEUS",
+   "t0": 0.56,
+   "t1": 0.95,
+   "words": [
+    [
+     "ODYSSEUS",
+     0.56,
+     0.95
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "WE WON THE WAR",
+   "t0": 1.0,
+   "t1": 1.89,
+   "words": [
+    [
+     "WE",
+     1.0,
+     1.38
+    ],
+    [
+     "WON",
+     1.38,
+     1.6
+    ],
+    [
+     "THE",
+     1.6,
+     1.72
+    ],
+    [
+     "WAR",
+     1.72,
+     1.89
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "You Headed FOR HOME",
+   "t0": 1.94,
+   "t1": 2.77,
+   "words": [
+    [
+     "You",
+     1.94,
+     2.16
+    ],
+    [
+     "Headed",
+     2.16,
+     2.38
+    ],
+    [
+     "FOR",
+     2.38,
+     2.6
+    ],
+    [
+     "HOME",
+     2.6,
+     2.77
+    ]
+   ],
+   "match": 0.84
+  },
+  {
+   "text": "Odysseus",
+   "t0": 2.82,
+   "t1": 4.75,
+   "words": [
+    [
+     "Odysseus",
+     2.82,
+     4.75
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "Most Brilliant of ALL MY GENERALS",
+   "t0": 4.8,
+   "t1": 7.07,
+   "words": [
+    [
+     "Most",
+     4.8,
+     5.92
+    ],
+    [
+     "Brilliant",
+     5.92,
+     6.22
+    ],
+    [
+     "of",
+     6.22,
+     6.42
+    ],
+    [
+     "ALL",
+     6.42,
+     6.56
+    ],
+    [
+     "MY",
+     6.56,
+     6.78
+    ],
+    [
+     "GENERALS",
+     6.78,
+     7.07
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "TALK TO AGAMEMNON",
+   "t0": 7.12,
+   "t1": 9.29,
+   "words": [
+    [
+     "TALK",
+     7.12,
+     8.64
+    ],
+    [
+     "TO",
+     8.64,
+     8.88
+    ],
+    [
+     "AGAMEMNON",
+     8.88,
+     9.29
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "ABOUT HOMECOMINGS...",
+   "t0": 9.34,
+   "t1": 10.91,
+   "words": [
+    [
+     "ABOUT",
+     9.34,
+     9.82
+    ],
+    [
+     "HOMECOMINGS...",
+     9.82,
+     10.56
+    ]
+   ],
+   "match": 1.0
+  },
+  {
+   "text": "Wait.. Agamemnon is here?",
+   "t0": 11.16,
+   "t1": 12.79,
+   "words": [
+    [
+     "Wait..",
+     11.16,
+     11.48
+    ],
+    [
+     "Agamemnon",
+     11.48,
+     11.8
+    ],
+    [
+     "is",
+     11.8,
+     12.12
+    ],
+    [
+     "here?",
+     12.12,
+     12.44
+    ]
+   ],
+   "match": 0.81
+  },
+  {
+   "text": "MY LORD",
+   "t0": 15.08,
+   "t1": 16.3,
+   "words": [
+    [
+     "MY",
+     15.08,
+     15.45
+    ],
+    [
+     "LORD",
+     15.45,
+     15.82
+    ]
+   ],
+   "match": "manual"
+  }
+ ],
+ "style": {
+  "note": "BiBi Dec 16: landscape full picture, HDR-bright grade (never dark), hard cuts only, no flash/shake/whip/push, small white captions inside the picture bottom timed to the real spoken words, no glow, no colour words, no repeated clip, no filler",
+  "grade": "hdr_bright",
+  "caption": "speech_white_small_inside_bottom"
+ }
+}
