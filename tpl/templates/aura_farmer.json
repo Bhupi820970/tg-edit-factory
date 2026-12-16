@@ -117,72 +117,92 @@
   {
    "t0": 18.9,
    "t1": 22.9,
-   "ts": 1710.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3019.61,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), build"
   },
   {
    "t0": 22.9,
    "t1": 24.9,
-   "ts": 367.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3050.61,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), build"
   },
   {
    "t0": 24.9,
    "t1": 26.87,
-   "ts": 5262.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3063.93,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), build"
   },
   {
    "t0": 26.87,
    "t1": 29.2,
-   "ts": 860.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3150.81,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), build"
   },
   {
    "t0": 29.2,
    "t1": 30.48,
-   "ts": 915.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3355.5,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 30.48,
    "t1": 31.5,
-   "ts": 1180.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3367.41,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 31.5,
    "t1": 33.0,
-   "ts": 1270.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3380.0,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 33.0,
    "t1": 34.23,
-   "ts": 2535.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3388.88,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 34.23,
    "t1": 34.85,
-   "ts": 2810.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3415.25,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 34.85,
    "t1": 35.18,
-   "ts": 965.0,
-   "win": 60,
-   "src": "main"
+   "ts": 3430.57,
+   "win": 0,
+   "src": "main",
+   "from_srt": true,
+   "why": "sack of Troy (subtitle moment), on the drop"
   },
   {
    "t0": 35.18,
@@ -581,5 +601,6 @@
   "note": "BiBi Dec 16: landscape full picture, HDR-bright grade (never dark), hard cuts only, no flash/shake/whip/push, small white captions inside the picture bottom timed to the real spoken words, no glow, no colour words, no repeated clip, no filler",
   "grade": "hdr_bright",
   "caption": "speech_white_small_inside_bottom"
- }
+ },
+ "srt": "srt/ody.srt.gz"
 }
