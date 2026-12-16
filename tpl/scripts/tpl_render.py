@@ -139,14 +139,15 @@ def speech_align(audio, caps, end, log=print):
     heard = Y.transcribe(v16)
     pcm = Y._pcm(v16); hop = 160; env = np.sqrt(np.convolve(pcm ** 2, np.ones(400) / 400, "same")[::hop] + 1e-12)
     floor = float(np.percentile(env, 20)); E = lambda t: env[max(0, min(len(env) - 1, int(t * 100)))]
+    pk = float(np.percentile(env, 95)); gthr = max(floor * 5, 0.12 * pk)
     def onset(t):
-        i0, i1 = max(0, int((t - 0.18) * 100)), min(len(env) - 1, int((t + 0.15) * 100))
-        seg = env[i0:i1 + 1]
-        if len(seg) < 3: return t
-        thr = max(floor * 4, 0.3 * float(seg.max()))
-        for j in range(len(seg)):
-            if seg[j] >= thr: return (i0 + j) / 100.0
-        return t
+        """voice start = the silence->voice rise nearest to the whisper time (+-0.3 s); inside running speech keep whisper."""
+        i0, i1 = max(0, int((t - 0.3) * 100)), min(len(env) - 1, int((t + 0.25) * 100))
+        seg = env[i0:i1 + 1] >= gthr
+        rises = [i0 + j for j in range(1, len(seg)) if seg[j] and not seg[j - 1]]
+        if not rises: return t
+        k = min(rises, key=lambda x: abs(x / 100.0 - t))
+        return k / 100.0 if abs(k / 100.0 - t) <= 0.3 else t
     def offset(t):
         i0, i1 = max(0, int((t - 0.2) * 100)), min(len(env) - 1, int((t + 0.25) * 100))
         seg = env[i0:i1 + 1]
@@ -179,7 +180,9 @@ def speech_align(audio, caps, end, log=print):
             else:
                 t[wi] = (ws[wi][1], ws[wi][2])
         for wi in range(n):
-            a_, b_ = t[wi]; a2 = onset(a_); b2 = offset(b_)
+            a_, b_ = t[wi]
+            gap = wi == 0 or a_ - t[wi - 1][1] > 0.12          # voice starts after a pause: snap to the real rise
+            a2 = onset(a_) if gap else a_; b2 = offset(b_)
             if b2 <= a2 + 0.08: b2 = a2 + max(0.12, b_ - a_)
             ws[wi] = [ws[wi][0], round(a2, 3), round(b2, 3), ws[wi][3]]
         for wi in range(1, n):   # monotonic
