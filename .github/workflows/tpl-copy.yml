@@ -1,0 +1,49 @@
+name: tpl-copy
+on:
+  workflow_dispatch:
+    inputs:
+      only: { description: "template name", required: false, default: "aura_farmer" }
+permissions:
+  contents: write
+concurrency: { group: telegram, cancel-in-progress: false }
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: { run: { working-directory: tpl } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          pip install -q telethon cryptg numpy opencv-python-headless pillow
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -q open_clip_torch
+          mkdir -p ~/.fonts && cp fonts/*.ttf ~/.fonts/ 2>/dev/null; fc-cache -f >/dev/null
+      - name: Reference data
+        env: { GH_TOKEN: "${{ github.token }}", TPL_KEY: "${{ secrets.TPL_KEY }}" }
+        run: |
+          mkdir -p tplwork/ref && gh release download tpl-ref -p r.bin -D tplwork --clobber
+          openssl enc -d -aes-256-cbc -pbkdf2 -in tplwork/r.bin -pass env:TPL_KEY | tar -x -C tplwork/ref && rm tplwork/r.bin
+      - name: Cut from plan file and render
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          PRIMARY_FILTER_BOT: ${{ secrets.PRIMARY_FILTER_BOT }}
+          FILTER_BOT: ${{ secrets.FILTER_BOT }}
+          ONLY: ${{ inputs.only }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::add-mask::$PRIMARY_FILTER_BOT"; echo "::add-mask::$FILTER_BOT"
+          python -u scripts/tpl_demo.py
+      - name: Save state
+        if: always()
+        run: |
+          cd ..; git config user.name tgef-bot; git config user.email bot@users.noreply.github.com
+          git add tpl/config/tg_source_state.json 2>/dev/null || true
+          git diff --cached --quiet && exit 0
+          git commit -qm "tpl-copy: state"
+          for i in 1 2 3 4; do git pull -q --rebase -X theirs && git push -q && break; sleep 5; done
