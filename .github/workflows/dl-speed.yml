@@ -1,0 +1,20 @@
+name: dl-speed
+on: { workflow_dispatch: {} }
+permissions: { contents: read }
+concurrency: { group: telegram, cancel-in-progress: false }
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.11" }
+      - run: pip install -q telethon cryptg pynacl jsonschema
+      - env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: python -u scripts/dl_speed.py

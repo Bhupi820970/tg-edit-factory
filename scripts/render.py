@@ -489,7 +489,7 @@ async def tg_part(blob):
     srcs = {}
     for k, mid in ids.items():
         m = await c.get_messages(ch["Raw_Media_Vault"], ids=int(mid))
-        p = os.path.join(WORK, f"src_{k}.bin"); await c.download_media(m, file=p); srcs[k] = p
+        p = os.path.join(WORK, f"src_{k}.bin"); import fastdl; await fastdl.fast_download(c, m, p); srcs[k] = p
     log("P:v")
     sm = await c.get_messages(ch["Music_Vault"], ids=int(entry["tg_message_id"]))
     song = os.path.join(WORK, "song.mp3"); await c.download_media(sm, file=song); log("P:s")
