@@ -44,6 +44,8 @@ def ts(s):
 
 # ---------- subtitles ----------
 def get_subs(src, info, plan):
+    if str(src).startswith("http"):   # streaming: embedded subs would need the whole file -> scenes are found by whisper on the plan windows
+        log("S:stream"); return []
     import pysubs2
     text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
     subs = [s for s in info["streams"] if s["codec_type"] == "subtitle" and s.get("codec_name") in text_codecs]
@@ -486,18 +488,31 @@ async def tg_part(blob):
     if entry is None:
         entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
     c = await tg_client(); ch = await channels(c)
-    srcs = {}
+    srcs = {}; servers = []
     for k, mid in ids.items():
         m = await c.get_messages(ch["Raw_Media_Vault"], ids=int(mid))
-        p = os.path.join(WORK, f"src_{k}.bin"); import fastdl; await fastdl.fast_download(c, m, p); srcs[k] = p
-    log("P:v")
+        if os.environ.get("FULL_DL") == "1":
+            p = os.path.join(WORK, f"src_{k}.bin"); import fastdl; await fastdl.fast_download(c, m, p); srcs[k] = p
+        else:   # stream: only the seconds the plan needs are pulled from Telegram (no full movie download)
+            import tgstream
+            sv, port = await tgstream._serve(c, m, m.file.size); servers.append(sv)
+            ext = os.path.splitext(getattr(m.file, "name", None) or "x.mkv")[1] or ".mkv"
+            srcs[k] = f"http://127.0.0.1:{port}/src_{k}{ext}"
+    log("P:v" if os.environ.get("FULL_DL") == "1" else "P:stream")
     sm = await c.get_messages(ch["Music_Vault"], ids=int(entry["tg_message_id"]))
     song = os.path.join(WORK, "song.mp3"); await c.download_media(sm, file=song); log("P:s")
-    await c.disconnect()
     out = "final.mp4"
     import build2
-    total = build2.build(srcs, song, plan, entry, out)
-    for p in srcs.values(): os.remove(p)
+    try:   # build runs in a worker thread so this loop keeps serving Telegram byte ranges to ffmpeg
+        total = await asyncio.to_thread(build2.build, srcs, song, plan, entry, out)
+    finally:
+        for sv in servers: sv.close()
+        await c.disconnect()
+        try:
+            import tgstream; log(f"S:pulled {tgstream.STATS['bytes'] // 2**20}MB")
+        except Exception: pass
+    for p in srcs.values():
+        if os.path.exists(p): os.remove(p)
     info, w, h = probe(out)
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
     note(stage="final", w=w, h=h, fps=v.get("r_frame_rate"), size=os.path.getsize(out), dur=info["format"].get("duration"))
