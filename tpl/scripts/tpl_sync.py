@@ -51,8 +51,8 @@ async def _cut_audio(c, msg, jobs, ext):
 
 def ref_words(tpl):
     out = []
-    for c in tpl.get("speech_captions") or []:
-        for w, a, b in c["words"]:
+    for c in (tpl.get("speech_captions") or []) + (tpl.get("kw_captions") or []):
+        for w, a, b, *_ in c["words"]:
             n = norm(w)
             if n: out.append((n, float(a), float(b)))
     return out

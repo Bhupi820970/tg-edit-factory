@@ -61,7 +61,7 @@ def main():
         smap = [None] * len(shots); keep = []
         plan_srcs = {"main": info}; plan_srcs.update(tpl.get("sources") or {})
         paths = {}
-        if tpl.get("srt") and os.environ.get("SYNC", "1") != "0":   # exact dialogue seconds from the movie's own audio
+        if (tpl.get("srt") or tpl.get("kw_captions")) and os.environ.get("SYNC", "1") != "0":   # exact dialogue seconds from the movie's own audio
             try:
                 si = plan_srcs["main"]
                 Y.sync(si, tpl, shots, lambda: S.fetch_file(si, si.get("episode") if si.get("type") != "movie" else None, state, want_msg=True), W, log=log)
@@ -163,7 +163,7 @@ def main():
         # upload this template's plan + demo right away (a later timeout must not lose them)
         try:
             subprocess.run("gh release view tpl-demo >/dev/null 2>&1 || gh release create tpl-demo --title tpl-demo --notes 'template demos' --prerelease", shell=True, timeout=120)
-            up = [f for f in (f"{W}/out/plan-{name}.json", f"{W}/out/demo-{name}.mp4") if os.path.exists(f)]
+            up = [f for f in (f"{W}/out/plan-{name}.json", f"{W}/out/demo-{name}.mp4", f"{W}/out/demo-{name}.caps.json") if os.path.exists(f)]
             if up: subprocess.run(["gh", "release", "upload", "tpl-demo", *up, "--clobber"], timeout=900); log(f"U:{name}")
             dm = f"{W}/out/demo-{name}.mp4"
             if os.path.exists(dm) and os.environ.get("POST_4K", "1") == "1":

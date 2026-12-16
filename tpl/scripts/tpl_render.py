@@ -90,49 +90,161 @@ def _faces(video, t, VW, VH):
     except Exception:
         return []
 
-def kw_place(cat, c, VW, VH, fs):
+def _font(fs):
+    from PIL import ImageFont
+    f = ImageFont.truetype(os.path.join(FONT_DIR, "PlayfairDisplay.ttf"), fs)
+    try: f.set_variation_by_name("Bold")
+    except Exception: pass
+    return f
+
+def text_w(txt, fs):
+    """Real pixel width of an upper-case caption in the bold serif (+ glow/border/pop room)."""
+    try: return _font(fs).getlength(txt.upper()) * 1.06 + 2 * 14
+    except Exception: return 0.62 * fs * len(txt) + 28
+
+def kw_chunks(words, fs, maxw):
+    """2-4 word chunks, broken at punctuation when possible, each one measured to fit inside the picture."""
+    out, cur = [], []
+    for k, w in enumerate(words):
+        cur.append(w)
+        left = len(words) - k - 1
+        brk = len(cur) >= 4 or (len(cur) >= 2 and re.search(r"[,.?!]$", w[0]) and left != 1) or \
+              (len(cur) >= 3 and left in (2, 3) and len(cur) + left > 4)
+        if brk and left: out.append(cur); cur = []
+    if cur: out.append(cur)
+    fin = []
+    for c in out:          # still too wide (long words): split further, never clip
+        while c:
+            n = len(c)
+            while n > 1 and text_w(" ".join(x[0] for x in c[:n]), fs) > maxw: n -= 1
+            fin.append(c[:n]); c = c[n:]
+    return fin
+
+def speech_align(audio, caps, end, log=print):
+    """Re-time every caption word on the FINAL audio: vocals stem (demucs) -> faster-whisper word times ->
+    snapped to the real voice onset/offset in the vocal energy. Unmatched words are interpolated."""
+    import numpy as np, difflib, shutil
+    tmp = tempfile.mkdtemp(prefix="sa"); wav = os.path.join(tmp, "a.wav")
+    sh(["ffmpeg", "-y", "-v", "error", "-i", audio, "-t", f"{end:.3f}", "-ac", "2", "-ar", "44100", wav])
+    voc = wav
+    try:
+        subprocess.run([sys.executable, "-m", "demucs", "--two-stems", "vocals", "-n", "htdemucs", "-o", tmp, wav],
+                       check=True, capture_output=True, timeout=1500)
+        voc = os.path.join(tmp, "htdemucs", "a", "vocals.wav")
+    except Exception as e: log(f"SA:demucs-x {type(e).__name__}")
+    v16 = os.path.join(tmp, "v16.wav"); sh(["ffmpeg", "-y", "-v", "error", "-i", voc, "-ac", "1", "-ar", "16000", v16])
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import tpl_sync as Y
+    from tg_common import norm
+    heard = Y.transcribe(v16)
+    pcm = Y._pcm(v16); hop = 160; env = np.sqrt(np.convolve(pcm ** 2, np.ones(400) / 400, "same")[::hop] + 1e-12)
+    floor = float(np.percentile(env, 20)); E = lambda t: env[max(0, min(len(env) - 1, int(t * 100)))]
+    def onset(t):
+        i0, i1 = max(0, int((t - 0.18) * 100)), min(len(env) - 1, int((t + 0.15) * 100))
+        seg = env[i0:i1 + 1]
+        if len(seg) < 3: return t
+        thr = max(floor * 4, 0.3 * float(seg.max()))
+        for j in range(len(seg)):
+            if seg[j] >= thr: return (i0 + j) / 100.0
+        return t
+    def offset(t):
+        i0, i1 = max(0, int((t - 0.2) * 100)), min(len(env) - 1, int((t + 0.25) * 100))
+        seg = env[i0:i1 + 1]
+        if len(seg) < 3: return t
+        thr = max(floor * 4, 0.25 * float(seg.max()))
+        for j in range(len(seg) - 1, -1, -1):
+            if seg[j] >= thr: return (i0 + j + 1) / 100.0
+        return t
+    flat = [(ci, wi, norm(w[0])) for ci, c in enumerate(caps) for wi, w in enumerate(c["words"])]
+    sm = difflib.SequenceMatcher(None, [x[2] for x in flat], [h[0] for h in heard], autojunk=False)
+    got = {}
+    for blk in sm.get_matching_blocks():
+        for j in range(blk.size):
+            ci, wi, _ = flat[blk.a + j]; h = heard[blk.b + j]
+            # only trust a match close to where the template expected it (same line, not a repeat elsewhere)
+            if abs(h[1] - caps[ci]["words"][wi][1]) < 2.5: got[(ci, wi)] = (h[1], h[2])
+    for ci, c in enumerate(caps):
+        ws = c["words"]; n = len(ws)
+        t = [got.get((ci, wi)) for wi in range(n)]
+        for wi in range(n):
+            if t[wi]: continue
+            pa = next(((k, t[k]) for k in range(wi - 1, -1, -1) if t[k]), None)
+            nb = next(((k, t[k]) for k in range(wi + 1, n) if t[k]), None)
+            if pa and nb:
+                a0, a1 = pa[1][1], nb[1][0]; f = (wi - pa[0]) / (nb[0] - pa[0]); x = a0 + (a1 - a0) * f
+                t[wi] = (x, x + max(0.12, (a1 - a0) / (nb[0] - pa[0])))
+            elif pa or nb:
+                d = 0.32; k, (x0, x1) = pa or nb; x = x1 + (wi - k - 1) * d if pa else x0 - (k - wi) * d
+                t[wi] = (x, x + d * 0.9)
+            else:
+                t[wi] = (ws[wi][1], ws[wi][2])
+        for wi in range(n):
+            a_, b_ = t[wi]; a2 = onset(a_); b2 = offset(b_)
+            if b2 <= a2 + 0.08: b2 = a2 + max(0.12, b_ - a_)
+            ws[wi] = [ws[wi][0], round(a2, 3), round(b2, 3), ws[wi][3]]
+        for wi in range(1, n):   # monotonic
+            if ws[wi][1] < ws[wi - 1][1] + 0.05: ws[wi][1] = round(ws[wi - 1][1] + 0.05, 3)
+        c["t0"], c["t1"] = ws[0][1], ws[-1][2]
+    log(f"SA:words {len(flat)} matched {len(got)}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    return caps
+
+def kw_place(cat, c, VW, VH, fs, tw):
     """Pick a caption spot INSIDE the picture that never covers a face: try bottom, top, then sides."""
-    tw = min(VW - 60, 0.56 * fs * len(c["text"])); th = fs * 1.35 * (2 if 0.56 * fs * len(c["text"]) > VW - 60 else 1)
+    th = fs * 1.4; M = 60
     faces = []
     for k in (0.15, 0.5, 0.85):
         faces += _faces(cat, c["t0"] + (c["t1"] - c["t0"]) * k, VW, VH)
-    cands = [(VW / 2, VH - 30 - th / 2), (VW / 2, 30 + th / 2), (VW * 0.27, VH - 30 - th / 2), (VW * 0.73, VH - 30 - th / 2),
-             (VW * 0.27, 30 + th / 2), (VW * 0.73, 30 + th / 2), (VW / 2, VH * 0.62)]
-    best, bo = cands[0], 1e18
+    cands = [(VW / 2, VH - 34 - th / 2), (VW / 2, 34 + th / 2), (VW * 0.27, VH - 34 - th / 2), (VW * 0.73, VH - 34 - th / 2),
+             (VW * 0.27, 34 + th / 2), (VW * 0.73, 34 + th / 2), (VW / 2, VH * 0.62)]
+    best, bo = None, 1e18
     for (x, y) in cands:
-        w = min(tw, VW * 0.46) if x != VW / 2 else tw
-        x = min(max(x, 30 + w / 2), VW - 30 - w / 2)
-        a = (x - w / 2, y - th / 2, x + w / 2, y + th / 2)
+        x = min(max(x, M + tw / 2), VW - M - tw / 2)          # whole text always inside the picture
+        a = (x - tw / 2, y - th / 2, x + tw / 2, y + th / 2)
         ov = sum(max(0, min(a[2], f[2]) - max(a[0], f[0])) * max(0, min(a[3], f[3]) - max(a[1], f[1])) for f in faces)
-        if ov <= 0: return x, y, w
-        if ov < bo: best, bo = (x, y, w), ov
+        if ov <= 0: return x, y
+        if ov < bo: best, bo = (x, y), ov
     return best
 
-def kw_events(tpl, cat, W, top, VW, VH):
-    """BiBi Dec 17: big serif words, keywords in their own colour + soft glow, white fillers, word-by-word pop,
-    shown only while spoken, always inside the picture and never on a face."""
-    ev = []; fn = tpl.get("font", "Playfair Display"); fs = int(tpl.get("kw_size", 52))
-    for c in tpl["kw_captions"]:
-        x, y, w = kw_place(cat, c, VW, VH, fs) if cat else (VW / 2, VH - 80, VW - 60)
-        f2 = fs if 0.56 * fs * len(c["text"]) <= VW - 60 or w >= VW - 60 else int(fs * 0.8)
-        ws = c["words"]; end = c["t1"] + 0.35
+def kw_events(tpl, cat, W, top, VW, VH, audio=None, end=None):
+    """BiBi Dec 17: big serif words, keywords in their own colour + soft glow, white fillers.
+    2-4 word chunks measured to fit the picture; every word appears on its real voice onset in the final audio,
+    the chunk leaves right after the voice stops; always inside the picture, never on a face."""
+    ev = []; fn = tpl.get("font", "Playfair Display"); fs = int(tpl.get("kw_size", 52)); M = 60
+    caps = json.loads(json.dumps(tpl["kw_captions"]))
+    if audio and os.environ.get("KW_ALIGN", "1") != "0":
+        try: caps = speech_align(audio, caps, end or tpl["duration"])
+        except Exception as e: print(f"SA:err {type(e).__name__} {str(e)[:120]}")
+    chunks = []
+    for c in caps:
+        for ch in kw_chunks(c["words"], fs, VW - 2 * M): chunks.append(ch)
+    rows = []
+    for n, ws in enumerate(chunks):
+        a0 = ws[0][1]; e = ws[-1][2] + 0.15
+        if n + 1 < len(chunks): e = min(e, chunks[n + 1][0][1] - 0.02)
+        if e <= a0 + 0.1: e = a0 + 0.1
+        txt = " ".join(w[0] for w in ws); tw = text_w(txt, fs)
+        x, y = kw_place(cat, {"t0": a0, "t1": e}, VW, VH, fs, tw) if cat else (VW / 2, VH - 80)
+        rows.append({"text": txt.upper(), "t0": round(a0, 3), "t1": round(e, 3), "x": round(x), "w": round(tw),
+                     "words": [[w[0], w[1], w[2]] for w in ws]})
         for k in range(len(ws)):
-            a = ws[k][1]; e = ws[k + 1][1] if k + 1 < len(ws) else end
-            if e <= a: continue
+            a = ws[k][1]; b = ws[k + 1][1] if k + 1 < len(ws) else e
+            if b <= a: continue
             parts = []
             for j, (wd, _, _, col) in enumerate(ws):
                 t = esc(wd.upper())
                 if j > k: parts.append("{\\alpha&HFF&}" + t); continue
-                pop = "{\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100)}" if j == k else ""
+                pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if j == k else ""
                 parts.append(pop + "{\\alpha&H00&\\1c" + ass_c(col) + "\\3c" + ass_c(col if col != "#FFFFFF" else "#202020") + "}" + t + "{\\fscx100\\fscy100}")
             body = " ".join(parts)
-            pos = f"{{\\an5\\pos({x:.0f},{top + y:.0f})\\fn{fn}\\b1\\fs{f2}\\q0}}"
-            ev.append(f"Dialogue: 1,{ts(a)},{ts(e)},Txt,,0,0,0,,{pos}{{\\bord6\\blur9\\shad0}}{body}")          # soft glow
+            pos = f"{{\\an5\\pos({x:.0f},{top + y:.0f})\\fn{fn}\\b1\\fs{fs}\\q2}}"
+            ev.append(f"Dialogue: 1,{ts(a)},{ts(b)},Txt,,0,0,0,,{pos}{{\\bord6\\blur9\\shad0}}{body}")          # soft glow
             body2 = re.sub(r"\\3c&H[0-9A-F]+&", "", body)
-            ev.append(f"Dialogue: 2,{ts(a)},{ts(e)},Txt,,0,0,0,,{pos}{{\\bord1.6\\shad3\\4c&H000000&\\3c&H101010&}}{body2}")  # crisp + drop shadow
+            ev.append(f"Dialogue: 2,{ts(a)},{ts(b)},Txt,,0,0,0,,{pos}{{\\bord1.6\\shad3\\4c&H000000&\\3c&H101010&}}{body2}")  # crisp + drop shadow
+    tpl["_kw_rows"] = rows
     return ev
 
-def build_ass(tpl, path, cat=None, band=None):
+def build_ass(tpl, path, cat=None, band=None, audio=None, end=None):
     W, H = tpl["size"]; base = tpl.get("cap_size", 32) * 1.0
     font = tpl.get("font", "Montserrat")
     hdr = f"""[Script Info]
@@ -162,7 +274,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             pos = f"{{\\an5\\pos({W/2:.0f},{yy:.0f})}}"
             g = ln.get("glow") or ln["color"]
             ev.append(f"Dialogue: {layer_txt},{ts(t0)},{ts(t1)},Txt,,0,0,0,,{pos}{{\\1c{ass_c(ln['color'] if ln['color']!='#FFFFFF' else '#FFFFFF')}\\3c&H101010&}}{txt}")
-    if tpl.get("kw_captions") and band: ev += kw_events(tpl, cat, W, *band)
+    if tpl.get("kw_captions") and band: ev += kw_events(tpl, cat, W, *band, audio=audio, end=end)
     sc = tpl.get("speech_captions") if tpl.get("_landscape") and not tpl.get("kw_captions") else None
     if sc:   # BiBi Dec 16: small white words inside the picture bottom, each word appears when it is spoken
         cx, cy = W / 2, tpl["_cap_bottom"]; fs = 46
@@ -265,7 +377,8 @@ def main(tpl_p, map_p, audio, out, ref=None):
         parts.append(p)
     lst = os.path.join(tmp, "l.txt"); open(lst, "w").write("".join(f"file '{p}'\n" for p in parts))
     cat = os.path.join(tmp, "cat.mp4"); sh(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", cat])
-    ass = os.path.join(tmp, "c.ass"); build_ass(tpl, ass, cat=cat, band=(top, VW, VH) if LAND else None)
+    ass = os.path.join(tmp, "c.ass"); build_ass(tpl, ass, cat=cat, band=(top, VW, VH) if LAND else None, audio=audio, end=end)
+    if tpl.get("_kw_rows"): json.dump(tpl["_kw_rows"], open(os.path.splitext(out)[0] + ".caps.json", "w"), indent=1)
     v = "[0:v]" + (f"pad={W}:{H}:0:{top}:black," if LAND else "")
     if tpl.get("title_bar"):
         v += f"drawbox=x=0:y={top - bar_h if LAND else 0}:w=iw:h={bar_h if LAND else int(tpl['title_bar']['h']*H)}:color=white:t=fill:enable='lt(t,{tpl['outro']['t0']})',"
