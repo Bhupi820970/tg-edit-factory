@@ -49,6 +49,8 @@ async def _post_4k(path, cap):
 def main():
     os.makedirs(os.path.dirname(S.STATE), exist_ok=True)
     srcs = json.load(open(REF + "/sources.json"))
+    for extra in sorted(glob.glob(REF + "/sources_*.json")):   # extra reference bundles (tpl-ref2, ...)
+        srcs.update(json.load(open(extra)))
     state = S.jload(S.STATE, {})
     only = os.environ.get("ONLY", "").strip(); rep = {}
     for tp in sorted(glob.glob("templates/*.json")):

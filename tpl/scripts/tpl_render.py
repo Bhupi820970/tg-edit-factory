@@ -1,7 +1,7 @@
 """Render a reference-style edit from a template (templates/*.json) and a shot map.
 shot map item: {"src": path, "t": start_sec_in_src, "cx": 0..1 horizontal crop centre, "zoom": >=1} ; or {"src": ref_path, "t": ref_t, "ref": true}
 Usage: tpl_render.py template.json shotmap.json audio.(wav|m4a) out.mp4"""
-import json, os, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT_DIR = os.path.join(ROOT, "fonts")
 
@@ -69,7 +69,70 @@ def line_text(line, words_shown, H, base):
     body = esc(vis) + (f"{{\\alpha&HFF&}} {esc(hid)}" if hid else "")
     return head + body
 
-def build_ass(tpl, path):
+
+FACE_MODEL = os.path.join(os.path.dirname(ROOT), "models", "face_detection_yunet_2023mar.onnx")
+
+def _faces(video, t, VW, VH):
+    """Face boxes (x0,y0,x1,y1) in picture-band pixels at time t (YuNet). Empty list if no model/frame."""
+    try:
+        import cv2, numpy as np
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0, t):.3f}", "-i", video, "-frames:v", "1",
+                              "-vf", f"scale={VW}:{VH}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], capture_output=True).stdout
+        if len(raw) < VW * VH * 3: return []
+        img = np.frombuffer(raw[:VW * VH * 3], np.uint8).reshape(VH, VW, 3)
+        det = cv2.FaceDetectorYN.create(FACE_MODEL, "", (VW, VH), 0.6, 0.3, 50)
+        _, f = det.detect(img)
+        out = []
+        for r in (f if f is not None else []):
+            x, y, w, h = [float(v) for v in r[:4]]
+            out.append((x - 0.15 * w, y - 0.25 * h, x + 1.15 * w, y + 1.2 * h))   # forehead..chin with margin
+        return out
+    except Exception:
+        return []
+
+def kw_place(cat, c, VW, VH, fs):
+    """Pick a caption spot INSIDE the picture that never covers a face: try bottom, top, then sides."""
+    tw = min(VW - 60, 0.56 * fs * len(c["text"])); th = fs * 1.35 * (2 if 0.56 * fs * len(c["text"]) > VW - 60 else 1)
+    faces = []
+    for k in (0.15, 0.5, 0.85):
+        faces += _faces(cat, c["t0"] + (c["t1"] - c["t0"]) * k, VW, VH)
+    cands = [(VW / 2, VH - 30 - th / 2), (VW / 2, 30 + th / 2), (VW * 0.27, VH - 30 - th / 2), (VW * 0.73, VH - 30 - th / 2),
+             (VW * 0.27, 30 + th / 2), (VW * 0.73, 30 + th / 2), (VW / 2, VH * 0.62)]
+    best, bo = cands[0], 1e18
+    for (x, y) in cands:
+        w = min(tw, VW * 0.46) if x != VW / 2 else tw
+        x = min(max(x, 30 + w / 2), VW - 30 - w / 2)
+        a = (x - w / 2, y - th / 2, x + w / 2, y + th / 2)
+        ov = sum(max(0, min(a[2], f[2]) - max(a[0], f[0])) * max(0, min(a[3], f[3]) - max(a[1], f[1])) for f in faces)
+        if ov <= 0: return x, y, w
+        if ov < bo: best, bo = (x, y, w), ov
+    return best
+
+def kw_events(tpl, cat, W, top, VW, VH):
+    """BiBi Dec 17: big serif words, keywords in their own colour + soft glow, white fillers, word-by-word pop,
+    shown only while spoken, always inside the picture and never on a face."""
+    ev = []; fn = tpl.get("font", "Playfair Display"); fs = int(tpl.get("kw_size", 52))
+    for c in tpl["kw_captions"]:
+        x, y, w = kw_place(cat, c, VW, VH, fs) if cat else (VW / 2, VH - 80, VW - 60)
+        f2 = fs if 0.56 * fs * len(c["text"]) <= VW - 60 or w >= VW - 60 else int(fs * 0.8)
+        ws = c["words"]; end = c["t1"] + 0.35
+        for k in range(len(ws)):
+            a = ws[k][1]; e = ws[k + 1][1] if k + 1 < len(ws) else end
+            if e <= a: continue
+            parts = []
+            for j, (wd, _, _, col) in enumerate(ws):
+                t = esc(wd.upper())
+                if j > k: parts.append("{\\alpha&HFF&}" + t); continue
+                pop = "{\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100)}" if j == k else ""
+                parts.append(pop + "{\\alpha&H00&\\1c" + ass_c(col) + "\\3c" + ass_c(col if col != "#FFFFFF" else "#202020") + "}" + t + "{\\fscx100\\fscy100}")
+            body = " ".join(parts)
+            pos = f"{{\\an5\\pos({x:.0f},{top + y:.0f})\\fn{fn}\\b1\\fs{f2}\\q0}}"
+            ev.append(f"Dialogue: 1,{ts(a)},{ts(e)},Txt,,0,0,0,,{pos}{{\\bord6\\blur9\\shad0}}{body}")          # soft glow
+            body2 = re.sub(r"\\3c&H[0-9A-F]+&", "", body)
+            ev.append(f"Dialogue: 2,{ts(a)},{ts(e)},Txt,,0,0,0,,{pos}{{\\bord1.6\\shad3\\4c&H000000&\\3c&H101010&}}{body2}")  # crisp + drop shadow
+    return ev
+
+def build_ass(tpl, path, cat=None, band=None):
     W, H = tpl["size"]; base = tpl.get("cap_size", 32) * 1.0
     font = tpl.get("font", "Montserrat")
     hdr = f"""[Script Info]
@@ -99,7 +162,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             pos = f"{{\\an5\\pos({W/2:.0f},{yy:.0f})}}"
             g = ln.get("glow") or ln["color"]
             ev.append(f"Dialogue: {layer_txt},{ts(t0)},{ts(t1)},Txt,,0,0,0,,{pos}{{\\1c{ass_c(ln['color'] if ln['color']!='#FFFFFF' else '#FFFFFF')}\\3c&H101010&}}{txt}")
-    sc = tpl.get("speech_captions") if tpl.get("_landscape") else None
+    if tpl.get("kw_captions") and band: ev += kw_events(tpl, cat, W, *band)
+    sc = tpl.get("speech_captions") if tpl.get("_landscape") and not tpl.get("kw_captions") else None
     if sc:   # BiBi Dec 16: small white words inside the picture bottom, each word appears when it is spoken
         cx, cy = W / 2, tpl["_cap_bottom"]; fs = 46
         for c in sc:
@@ -115,7 +179,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 vis = " ".join(x[0] for x in ws[:k + 1]); hid = " ".join(x[0] for x in ws[k + 1:])
                 body = vis + (f"{{\\alpha&HFF&}} {hid}" if hid else "")
                 ev.append(f"Dialogue: 2,{ts(a)},{ts(e)},Txt,,0,0,0,,{{\\an2\\pos({cx:.0f},{cy:.0f})\\fs{fs}\\bord3\\shad1\\1c&HFFFFFF&\\3c&H000000&\\q0}}{body}")
-    for c in ([] if sc else tpl["captions"]):
+    for c in ([] if (sc or tpl.get("kw_captions")) else tpl["captions"]):
         t0, t1, lines = c["t0"], c["t1"], c["lines"]
         if c.get("reveal", "word") == "none":
             emit(t0, t1, [(l, 99) for l in lines], c["y"]); continue
@@ -169,6 +233,9 @@ def main(tpl_p, map_p, audio, out, ref=None):
         # BiBi Dec 16: bright HDR-style look, rich colour, open shadows - never dark
         gvf = ("eq=contrast=1.07:saturation=1.22:gamma=1.06,"
                "curves=master='0/0 0.12/0.15 0.5/0.56 0.85/0.9 1/1',unsharp=5:5:0.5")
+        if (tpl.get("style") or {}).get("grade") == "teal_orange":   # BiBi Dec 17: cinematic teal shadows / orange skin, still bright
+            gvf = ("eq=contrast=1.08:saturation=1.12:gamma=1.04,"
+                   "colorbalance=rs=-0.06:gs=-0.01:bs=0.08:rm=0.02:bm=-0.02:rh=0.07:gh=0.01:bh=-0.06,unsharp=5:5:0.5")
     else:
         W, H = tpl["size"]; VW, VH = W, H; top = 0; end = tpl["duration"]; bar_h = 0
         gvf = grade_vf(tpl.get("grade", {}))
@@ -198,7 +265,7 @@ def main(tpl_p, map_p, audio, out, ref=None):
         parts.append(p)
     lst = os.path.join(tmp, "l.txt"); open(lst, "w").write("".join(f"file '{p}'\n" for p in parts))
     cat = os.path.join(tmp, "cat.mp4"); sh(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", cat])
-    ass = os.path.join(tmp, "c.ass"); build_ass(tpl, ass)
+    ass = os.path.join(tmp, "c.ass"); build_ass(tpl, ass, cat=cat, band=(top, VW, VH) if LAND else None)
     v = "[0:v]" + (f"pad={W}:{H}:0:{top}:black," if LAND else "")
     if tpl.get("title_bar"):
         v += f"drawbox=x=0:y={top - bar_h if LAND else 0}:w=iw:h={bar_h if LAND else int(tpl['title_bar']['h']*H)}:color=white:t=fill:enable='lt(t,{tpl['outro']['t0']})',"

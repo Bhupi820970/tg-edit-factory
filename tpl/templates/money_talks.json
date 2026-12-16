@@ -1,0 +1,1081 @@
+{
+ "name": "money_talks",
+ "ref": "mrt",
+ "size": [
+  720,
+  800
+ ],
+ "duration": 59.57,
+ "about": "Crime 101 cafe/street + bar dialogue (Mike & Sharon), coloured keyword serif captions, drop -> short suits/cars montage",
+ "song": {
+  "title": "FUNK POWER",
+  "artist": "LLOYDS PH & yatashi",
+  "year": 2026
+ },
+ "font": "Playfair Display",
+ "cap_size": 30,
+ "grade": {
+  "tint": "teal_orange"
+ },
+ "push_in": 0,
+ "montage_from": 54.85,
+ "montage_fx": {},
+ "flash_at": [],
+ "outro": {
+  "t0": 58.933,
+  "style": "none",
+  "text": ""
+ },
+ "captions": [],
+ "kw_captions": [
+  {
+   "text": "What motivates you?",
+   "t0": 0.0,
+   "t1": 1.86,
+   "words": [
+    [
+     "What",
+     0.0,
+     0.68,
+     "#FF3B30"
+    ],
+    [
+     "motivates",
+     0.68,
+     1.24,
+     "#FF3B30"
+    ],
+    [
+     "you?",
+     1.24,
+     1.86,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Uh, money I guess",
+   "t0": 2.4,
+   "t1": 3.34,
+   "words": [
+    [
+     "Uh,",
+     2.4,
+     2.46,
+     "#FFFFFF"
+    ],
+    [
+     "money",
+     2.46,
+     2.74,
+     "#FF3B30"
+    ],
+    [
+     "I",
+     2.9,
+     3.08,
+     "#FF3B30"
+    ],
+    [
+     "guess",
+     3.08,
+     3.34,
+     "#FF3B30"
+    ]
+   ]
+  },
+  {
+   "text": "What?",
+   "t0": 5.38,
+   "t1": 5.56,
+   "words": [
+    [
+     "What?",
+     5.38,
+     5.56,
+     "#FF3B30"
+    ]
+   ]
+  },
+  {
+   "text": "You into cars?",
+   "t0": 8.8,
+   "t1": 9.3,
+   "words": [
+    [
+     "You",
+     8.8,
+     8.97,
+     "#E8873A"
+    ],
+    [
+     "into",
+     8.97,
+     9.13,
+     "#E8873A"
+    ],
+    [
+     "cars?",
+     9.13,
+     9.3,
+     "#E8873A"
+    ]
+   ]
+  },
+  {
+   "text": "I like the ones with a bit of character",
+   "t0": 10.5,
+   "t1": 12.36,
+   "words": [
+    [
+     "I",
+     10.5,
+     10.71,
+     "#FFFFFF"
+    ],
+    [
+     "like",
+     10.71,
+     10.91,
+     "#FFFFFF"
+    ],
+    [
+     "the",
+     10.91,
+     11.12,
+     "#3DDC84"
+    ],
+    [
+     "ones",
+     11.12,
+     11.33,
+     "#3DDC84"
+    ],
+    [
+     "with",
+     11.33,
+     11.53,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     11.53,
+     11.74,
+     "#3DDC84"
+    ],
+    [
+     "bit",
+     11.74,
+     11.95,
+     "#3DDC84"
+    ],
+    [
+     "of",
+     11.95,
+     12.15,
+     "#FFFFFF"
+    ],
+    [
+     "character",
+     12.15,
+     12.36,
+     "#FFC83D"
+    ]
+   ]
+  },
+  {
+   "text": "Would that be old ones or new",
+   "t0": 13.94,
+   "t1": 16.02,
+   "words": [
+    [
+     "Would",
+     13.94,
+     14.24,
+     "#FFFFFF"
+    ],
+    [
+     "that",
+     14.24,
+     14.53,
+     "#FFFFFF"
+    ],
+    [
+     "be",
+     14.53,
+     14.83,
+     "#FFFFFF"
+    ],
+    [
+     "old",
+     14.83,
+     15.13,
+     "#FFC83D"
+    ],
+    [
+     "ones",
+     15.13,
+     15.43,
+     "#FFFFFF"
+    ],
+    [
+     "or",
+     15.43,
+     15.72,
+     "#FFFFFF"
+    ],
+    [
+     "new",
+     15.72,
+     16.02,
+     "#FFC83D"
+    ]
+   ]
+  },
+  {
+   "text": "Today an old one",
+   "t0": 16.68,
+   "t1": 17.56,
+   "words": [
+    [
+     "Today",
+     16.68,
+     16.9,
+     "#3DDC84"
+    ],
+    [
+     "an",
+     16.9,
+     17.12,
+     "#FFFFFF"
+    ],
+    [
+     "old",
+     17.12,
+     17.34,
+     "#3DDC84"
+    ],
+    [
+     "one",
+     17.34,
+     17.56,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Today..",
+   "t0": 18.18,
+   "t1": 18.5,
+   "words": [
+    [
+     "Today..",
+     18.18,
+     18.5,
+     "#3DDC84"
+    ]
+   ]
+  },
+  {
+   "text": "I need to be in your line of work.",
+   "t0": 19.42,
+   "t1": 20.94,
+   "words": [
+    [
+     "I",
+     19.42,
+     19.76,
+     "#FFFFFF"
+    ],
+    [
+     "need",
+     19.76,
+     19.9,
+     "#FFFFFF"
+    ],
+    [
+     "to",
+     19.9,
+     20.02,
+     "#FFFFFF"
+    ],
+    [
+     "be",
+     20.02,
+     20.12,
+     "#FFFFFF"
+    ],
+    [
+     "in",
+     20.12,
+     20.24,
+     "#FFFFFF"
+    ],
+    [
+     "your",
+     20.24,
+     20.36,
+     "#FF5FA2"
+    ],
+    [
+     "line",
+     20.36,
+     20.58,
+     "#FF5FA2"
+    ],
+    [
+     "of",
+     20.58,
+     20.74,
+     "#FF5FA2"
+    ],
+    [
+     "work.",
+     20.74,
+     20.94,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "That is a beautiful car though.",
+   "t0": 22.44,
+   "t1": 24.5,
+   "words": [
+    [
+     "That",
+     22.44,
+     22.68,
+     "#FFFFFF"
+    ],
+    [
+     "is",
+     22.68,
+     22.96,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     22.96,
+     23.2,
+     "#FFFFFF"
+    ],
+    [
+     "beautiful",
+     23.2,
+     23.7,
+     "#E8873A"
+    ],
+    [
+     "car",
+     23.7,
+     24.18,
+     "#E8873A"
+    ],
+    [
+     "though.",
+     24.18,
+     24.5,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "I underestimated you..",
+   "t0": 25.3,
+   "t1": 26.6,
+   "words": [
+    [
+     "I",
+     25.3,
+     25.4,
+     "#FFFFFF"
+    ],
+    [
+     "underestimated",
+     25.4,
+     25.88,
+     "#FF3B30"
+    ],
+    [
+     "you..",
+     25.88,
+     26.6,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Mike",
+   "t0": 26.94,
+   "t1": 27.22,
+   "words": [
+    [
+     "Mike",
+     26.94,
+     27.22,
+     "#5FC8FF"
+    ]
+   ]
+  },
+  {
+   "text": "Sharon..",
+   "t0": 28.24,
+   "t1": 28.52,
+   "words": [
+    [
+     "Sharon..",
+     28.24,
+     28.52,
+     "#5FC8FF"
+    ]
+   ]
+  },
+  {
+   "text": "Nice to meet you Mike",
+   "t0": 28.52,
+   "t1": 30.5,
+   "words": [
+    [
+     "Nice",
+     28.52,
+     28.92,
+     "#FFFFFF"
+    ],
+    [
+     "to",
+     28.92,
+     29.31,
+     "#FFFFFF"
+    ],
+    [
+     "meet",
+     29.31,
+     29.71,
+     "#FFFFFF"
+    ],
+    [
+     "you",
+     29.71,
+     30.1,
+     "#FFFFFF"
+    ],
+    [
+     "Mike",
+     30.1,
+     30.5,
+     "#5FC8FF"
+    ]
+   ]
+  },
+  {
+   "text": "Nice to meet you too.",
+   "t0": 30.92,
+   "t1": 31.52,
+   "words": [
+    [
+     "Nice",
+     30.92,
+     31.02,
+     "#FFFFFF"
+    ],
+    [
+     "to",
+     31.02,
+     31.16,
+     "#FFFFFF"
+    ],
+    [
+     "meet",
+     31.16,
+     31.24,
+     "#FFFFFF"
+    ],
+    [
+     "you",
+     31.24,
+     31.4,
+     "#FFFFFF"
+    ],
+    [
+     "too.",
+     31.48,
+     31.52,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "So you get real good at reading people.",
+   "t0": 32.72,
+   "t1": 34.96,
+   "words": [
+    [
+     "So",
+     32.72,
+     33.14,
+     "#FFFFFF"
+    ],
+    [
+     "you",
+     33.14,
+     33.28,
+     "#FFFFFF"
+    ],
+    [
+     "get",
+     33.28,
+     33.44,
+     "#FFFFFF"
+    ],
+    [
+     "real",
+     33.44,
+     33.72,
+     "#3DDC84"
+    ],
+    [
+     "good",
+     33.72,
+     34.04,
+     "#3DDC84"
+    ],
+    [
+     "at",
+     34.04,
+     34.22,
+     "#FFFFFF"
+    ],
+    [
+     "reading",
+     34.22,
+     34.44,
+     "#3DDC84"
+    ],
+    [
+     "people.",
+     34.44,
+     34.96,
+     "#3DDC84"
+    ]
+   ]
+  },
+  {
+   "text": "What have you read about me?",
+   "t0": 35.96,
+   "t1": 37.62,
+   "words": [
+    [
+     "What",
+     35.96,
+     36.24,
+     "#FFC83D"
+    ],
+    [
+     "have",
+     36.24,
+     36.51,
+     "#FFFFFF"
+    ],
+    [
+     "you",
+     36.51,
+     36.79,
+     "#FFFFFF"
+    ],
+    [
+     "read",
+     36.79,
+     37.07,
+     "#FFC83D"
+    ],
+    [
+     "about",
+     37.07,
+     37.34,
+     "#FFFFFF"
+    ],
+    [
+     "me?",
+     37.34,
+     37.62,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Okay..",
+   "t0": 39.46,
+   "t1": 39.88,
+   "words": [
+    [
+     "Okay..",
+     39.46,
+     39.88,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "You look like a person who has secrets.",
+   "t0": 40.5,
+   "t1": 42.22,
+   "words": [
+    [
+     "You",
+     40.5,
+     40.72,
+     "#FFFFFF"
+    ],
+    [
+     "look",
+     40.72,
+     40.88,
+     "#FFFFFF"
+    ],
+    [
+     "like",
+     40.88,
+     41.04,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     41.04,
+     41.18,
+     "#FFFFFF"
+    ],
+    [
+     "person",
+     41.18,
+     41.38,
+     "#FFFFFF"
+    ],
+    [
+     "who",
+     41.38,
+     41.64,
+     "#FFFFFF"
+    ],
+    [
+     "has",
+     41.64,
+     41.8,
+     "#B98CFF"
+    ],
+    [
+     "secrets.",
+     41.8,
+     42.22,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Your hair, your nails, 12 thousand dollar watch there.",
+   "t0": 43.04,
+   "t1": 46.86,
+   "words": [
+    [
+     "Your",
+     43.04,
+     43.42,
+     "#FFFFFF"
+    ],
+    [
+     "hair,",
+     43.42,
+     43.84,
+     "#FFC83D"
+    ],
+    [
+     "your",
+     44.18,
+     44.32,
+     "#FFFFFF"
+    ],
+    [
+     "nails,",
+     44.32,
+     44.6,
+     "#FFC83D"
+    ],
+    [
+     "12",
+     45.06,
+     45.06,
+     "#3DDC84"
+    ],
+    [
+     "thousand",
+     45.06,
+     45.44,
+     "#3DDC84"
+    ],
+    [
+     "dollar",
+     45.44,
+     45.96,
+     "#3DDC84"
+    ],
+    [
+     "watch",
+     45.96,
+     46.5,
+     "#3DDC84"
+    ],
+    [
+     "there.",
+     46.5,
+     46.86,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Everything is just a little too perfect..",
+   "t0": 47.5,
+   "t1": 50.42,
+   "words": [
+    [
+     "Everything",
+     47.5,
+     47.92,
+     "#FF3B30"
+    ],
+    [
+     "is",
+     47.92,
+     48.32,
+     "#FFFFFF"
+    ],
+    [
+     "just",
+     48.32,
+     48.66,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     48.66,
+     49.2,
+     "#FFFFFF"
+    ],
+    [
+     "little",
+     49.2,
+     49.68,
+     "#FFFFFF"
+    ],
+    [
+     "too",
+     49.68,
+     49.92,
+     "#FF3B30"
+    ],
+    [
+     "perfect..",
+     49.92,
+     50.42,
+     "#FFFFFF"
+    ]
+   ]
+  },
+  {
+   "text": "Which tells me you have a lot of money and a lot of time on your hands, Mike.",
+   "t0": 50.84,
+   "t1": 54.3,
+   "words": [
+    [
+     "Which",
+     50.84,
+     51.22,
+     "#FFFFFF"
+    ],
+    [
+     "tells",
+     51.22,
+     51.52,
+     "#FFFFFF"
+    ],
+    [
+     "me",
+     51.52,
+     51.82,
+     "#FFFFFF"
+    ],
+    [
+     "you",
+     51.82,
+     51.98,
+     "#FFFFFF"
+    ],
+    [
+     "have",
+     51.98,
+     52.14,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     52.14,
+     52.26,
+     "#FFFFFF"
+    ],
+    [
+     "lot",
+     52.26,
+     52.38,
+     "#FFFFFF"
+    ],
+    [
+     "of",
+     52.38,
+     52.5,
+     "#FF3B30"
+    ],
+    [
+     "money",
+     52.5,
+     52.7,
+     "#FFFFFF"
+    ],
+    [
+     "and",
+     52.7,
+     52.86,
+     "#FFFFFF"
+    ],
+    [
+     "a",
+     52.86,
+     52.96,
+     "#FFFFFF"
+    ],
+    [
+     "lot",
+     52.96,
+     53.08,
+     "#3DDC84"
+    ],
+    [
+     "of",
+     53.08,
+     53.22,
+     "#FFFFFF"
+    ],
+    [
+     "time",
+     53.22,
+     53.42,
+     "#FFFFFF"
+    ],
+    [
+     "on",
+     53.42,
+     53.62,
+     "#FFFFFF"
+    ],
+    [
+     "your",
+     53.62,
+     53.8,
+     "#5FC8FF"
+    ],
+    [
+     "hands,",
+     53.8,
+     53.96,
+     "#FFFFFF"
+    ],
+    [
+     "Mike.",
+     54.3,
+     54.3,
+     "#FFFFFF"
+    ]
+   ]
+  }
+ ],
+ "style": {
+  "note": "BiBi Dec 17: landscape full picture (never cropped), teal/orange grade, hard cuts only, no flash/zoom/shake, big serif captions INSIDE the picture with coloured keywords, word-by-word pop, never on a face (YuNet per caption), no title box, no watermark/outro card, English audio",
+  "grade": "teal_orange",
+  "caption": "kw_serif_faceaware"
+ },
+ "shots": [
+  {
+   "t0": 0,
+   "t1": 1.767,
+   "src": "main"
+  },
+  {
+   "t0": 1.767,
+   "t1": 3.15,
+   "src": "main"
+  },
+  {
+   "t0": 3.15,
+   "t1": 5.017,
+   "src": "main"
+  },
+  {
+   "t0": 5.017,
+   "t1": 6.4,
+   "src": "main"
+  },
+  {
+   "t0": 6.4,
+   "t1": 8.017,
+   "src": "main"
+  },
+  {
+   "t0": 8.017,
+   "t1": 9.017,
+   "src": "main"
+  },
+  {
+   "t0": 9.017,
+   "t1": 11.317,
+   "src": "main"
+  },
+  {
+   "t0": 11.317,
+   "t1": 14.233,
+   "src": "main"
+  },
+  {
+   "t0": 14.233,
+   "t1": 15.9,
+   "src": "main"
+  },
+  {
+   "t0": 15.9,
+   "t1": 18.983,
+   "src": "main"
+  },
+  {
+   "t0": 18.983,
+   "t1": 22.017,
+   "src": "main"
+  },
+  {
+   "t0": 22.017,
+   "t1": 24.433,
+   "src": "main"
+  },
+  {
+   "t0": 24.433,
+   "t1": 26.683,
+   "src": "main"
+  },
+  {
+   "t0": 26.683,
+   "t1": 29.267,
+   "src": "main"
+  },
+  {
+   "t0": 29.267,
+   "t1": 32.15,
+   "src": "main"
+  },
+  {
+   "t0": 32.15,
+   "t1": 35.35,
+   "src": "main"
+  },
+  {
+   "t0": 35.35,
+   "t1": 38.85,
+   "src": "main"
+  },
+  {
+   "t0": 38.85,
+   "t1": 40.1,
+   "src": "main"
+  },
+  {
+   "t0": 40.1,
+   "t1": 42.767,
+   "src": "main"
+  },
+  {
+   "t0": 42.767,
+   "t1": 44.067,
+   "src": "main"
+  },
+  {
+   "t0": 44.067,
+   "t1": 45.267,
+   "src": "main"
+  },
+  {
+   "t0": 45.267,
+   "t1": 46.767,
+   "src": "main"
+  },
+  {
+   "t0": 46.767,
+   "t1": 49.017,
+   "src": "main"
+  },
+  {
+   "t0": 49.017,
+   "t1": 50.183,
+   "src": "main"
+  },
+  {
+   "t0": 50.183,
+   "t1": 51.517,
+   "src": "main"
+  },
+  {
+   "t0": 51.517,
+   "t1": 53.35,
+   "src": "main"
+  },
+  {
+   "t0": 53.35,
+   "t1": 54.85,
+   "src": "main"
+  },
+  {
+   "t0": 54.85,
+   "t1": 55.433,
+   "src": "main"
+  },
+  {
+   "t0": 55.433,
+   "t1": 56.017,
+   "src": "main"
+  },
+  {
+   "t0": 56.017,
+   "t1": 56.6,
+   "src": "main"
+  },
+  {
+   "t0": 56.6,
+   "t1": 57.183,
+   "src": "main"
+  },
+  {
+   "t0": 57.183,
+   "t1": 57.767,
+   "src": "main"
+  },
+  {
+   "t0": 57.767,
+   "t1": 58.35,
+   "src": "main"
+  },
+  {
+   "t0": 58.35,
+   "t1": 58.933,
+   "src": "main"
+  },
+  {
+   "t0": 58.933,
+   "t1": 59.57
+  }
+ ]
+}

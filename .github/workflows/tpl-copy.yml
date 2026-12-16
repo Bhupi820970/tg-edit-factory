@@ -27,6 +27,12 @@ jobs:
         run: |
           mkdir -p tplwork/ref && gh release download tpl-ref -p r.bin -D tplwork --clobber
           openssl enc -d -aes-256-cbc -pbkdf2 -in tplwork/r.bin -pass env:TPL_KEY | tar -x -C tplwork/ref && rm tplwork/r.bin
+      - name: Extra reference data
+        env: { GH_TOKEN: "${{ github.token }}", TPL_KEY2: "${{ secrets.TPL_KEY2 }}" }
+        run: |
+          [ -n "$TPL_KEY2" ] || exit 0
+          gh release download tpl-ref2 -p r2.bin -D tplwork --clobber || exit 0
+          openssl enc -d -aes-256-cbc -pbkdf2 -in tplwork/r2.bin -pass env:TPL_KEY2 | tar -x -C tplwork/ref && rm tplwork/r2.bin
       - name: Cut from plan file and render
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
