@@ -596,7 +596,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             ws_clip = m["ws"] if m.get("ws") else words_of(vocals(srcs[k], m["st"], d))
             caps, n_interp = align(m["caption"], ws_clip, d)
             tsrc = "vocals"
-            if m.get("unverified") and (not caps or n_interp / max(1, len(m["caption"])) > 0.4):
+            if m.get("unverified") and m.get("cues") and (not caps or n_interp / max(1, len(m["caption"])) > 0.4):
                 caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]; tsrc = "subtitle_cues"
             qb[s["order"]]["caption_timing"] = tsrc
             med, nm = sync_check(srcs[k], m["st"], d, caps)
@@ -651,7 +651,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             at = min(max(mon_start + 0.5, (tl_beats[1] if len(tl_beats) > 1 else mon_start + 1.0)), max(mon_start, total - d - 0.3))
             put_audio(srcs[k], m["st"], d, at)
             caps, ni = align(m["caption"], m["ws"], d)
-            if m.get("unverified") and (not caps or ni / max(1, len(m["caption"])) > 0.4):
+            if m.get("unverified") and m.get("cues") and (not caps or ni / max(1, len(m["caption"])) > 0.4):
                 caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]
             words += [{"t0": at + a, "t1": at + b, "word": w.upper()} for a, b, w in caps]
             dlg_windows.append((at, at + d, 0.6)); q.update({"heard": m["heard"], "at": round(at, 2)})

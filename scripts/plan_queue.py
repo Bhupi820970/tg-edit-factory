@@ -3,6 +3,7 @@
   run   : worker. Processes ALL unprocessed plans one by one, oldest first (fetch -> render inline), marks each done/failed.
 Tracking = data/state.enc (encrypted): plans[drive_file_id] = {mt: modifiedTime, status, attempts, reason}.
 Plans are data only: parsed + schema-validated, never executed."""
+import time
 import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -46,6 +47,7 @@ def unprocessed(state, files, retry_failed=False):
         if e is None: out.append(f); continue
         same = e.get("mt") is None or e.get("mt") == f["mt"]
         if not same: out.append(f); continue                 # edited / re-uploaded -> new version
+        if retry_failed and e.get("status") == "invalid": out.append(f); continue   # cheap local re-check (was often a network hiccup)
         if e.get("status") in FINAL: continue
         if e.get("status") == "failed":
             if retry_failed and e.get("reason") in ("fetch", "cap", "render"):
@@ -59,7 +61,7 @@ def unprocessed(state, files, retry_failed=False):
 def attempts_for(state, f, retry_failed=False):
     e = state.get("plans", {}).get(f["id"])
     if e is None or (e.get("mt") not in (None, f["mt"])): return 0
-    if retry_failed and e.get("status") == "failed" and e.get("reason") in ("fetch", "cap", "render"): return 0
+    if retry_failed and (e.get("status") == "invalid" or (e.get("status") == "failed" and e.get("reason") in ("fetch", "cap", "render"))): return 0
     return e.get("attempts", 0)
 
 # ---------------- Drive ----------------
@@ -210,8 +212,15 @@ def run():
             att = attempts_for(st, f, retry_failed=retry_failed) + 1
             mark(f["id"], mt=f["mt"], status="running", attempts=att); push_state()
             log(f"Q:{n}:start a{att}")
+            raw, rerr = None, None
+            for _try in range(4):                      # network hiccup (broken pipe / SSL EOF) is not a bad plan
+                try: raw = read_text(d, f); break
+                except Exception as e: rerr = e; time.sleep(5 * (_try + 1))
+            if raw is None:
+                mark(f["id"], status="failed", reason="fetch"); note(stage="queue", file=f["name"], read_error=str(rerr)[:300])
+                summary["failed"] += 1; fail_notes.append(f"{f['name']} (Drive read)"); log(f"Q:{n}:readfail"); push_state(); continue
             try:
-                plan = extract_json(read_text(d, f))
+                plan = extract_json(raw)
                 plan = validate(plan)
             except Exception as e:
                 mark(f["id"], status="invalid", reason="schema"); note(stage="queue", file=f["name"], invalid=str(e)[:300])
