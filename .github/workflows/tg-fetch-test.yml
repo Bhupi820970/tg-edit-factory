@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install
-        run: pip install -q telethon pynacl
+        run: pip install -q telethon cryptg pynacl
       - name: Fetch test
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
