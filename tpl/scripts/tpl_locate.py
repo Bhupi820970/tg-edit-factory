@@ -51,7 +51,7 @@ def _ref_img(ref, t, RW, RH):
     g[: int(h * 0.09)] = 0                          # title bar
     return a, g
 
-def locate(ref, tpl, src, log=print, only=None):
+def locate(ref, tpl, src, log=print, only=None, loose=False):
     RW, RH = tpl["size"]
     shots = [s for s in tpl["shots"] if s["t0"] < tpl["outro"]["t0"] - 0.01]
     want = list(range(len(shots))) if only is None else sorted(only)
@@ -125,7 +125,7 @@ def locate(ref, tpl, src, log=print, only=None):
         inl, cs, st, fl = scored[0]
         ok = inl >= 14 or (inl >= 9 and cs >= 0.82)
         log(f"L:{i} inl={inl:.0f} clip={cs:.2f} t={st:.1f} {'ok' if ok else 'rej'}")
-        if not ok: continue
+        if not ok and not loose: continue
         # exact start frame: 24 fps around the found moment, SIFT on the middle sample
         k = idx[len(idx) // 2]; key = "ff" if fl else "f"
         a = max(0.0, st + samp[k]["off"] - 0.7)
@@ -136,7 +136,7 @@ def locate(ref, tpl, src, log=print, only=None):
             sc = [_inliers(samp[k][key], _feats(f)) for f in fr]
             q = int(np.argmax(sc))
             if sc[q] >= inl * 0.8: st = a + q / 24.0 - samp[k]["off"]
-        res[i] = {"src": src, "t": max(0.0, st), "cx": 0.5, "zoom": 1.0, "flip": bool(fl), "score": round(float(inl), 1)}
+        res[i] = {"src": src, "t": max(0.0, st), "cx": 0.5, "zoom": 1.0, "flip": bool(fl), "score": round(float(inl), 1), "clip": round(float(cs), 3), "ok": bool(ok)}
     return res
 
 def pin(ref, tpl, i, clip, guess, log=print):

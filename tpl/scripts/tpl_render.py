@@ -163,7 +163,8 @@ def speech_align(audio, caps, end, log=print):
         for j in range(blk.size):
             ci, wi, _ = flat[blk.a + j]; h = heard[blk.b + j]
             # only trust a match close to where the template expected it (same line, not a repeat elsewhere)
-            if abs(h[1] - caps[ci]["words"][wi][1]) < 2.5: got[(ci, wi)] = (h[1], h[2])
+            c_ = caps[ci]
+            if abs(h[1] - c_["words"][wi][1]) < 0.7 and c_["t0"] - 0.6 <= h[1] <= c_["t1"] + 0.6: got[(ci, wi)] = (h[1], h[2])
     for ci, c in enumerate(caps):
         ws = c["words"]; n = len(ws)
         t = [got.get((ci, wi)) for wi in range(n)]

@@ -561,10 +561,16 @@
    ]
   },
   {
-   "text": "What have you read about me?",
-   "t0": 35.96,
+   "text": "And what have you read about me?",
+   "t0": 35.66,
    "t1": 37.62,
    "words": [
+    [
+     "And",
+     35.66,
+     35.91,
+     "#FFFFFF"
+    ],
     [
      "What",
      35.96,
@@ -1164,5 +1170,8 @@
    "t1": 59.57
   }
  ],
- "plan_from": "run 49893962587 (locate on full movie); dialogue shots re-pinned from the movie audio each run"
+ "plan_from": "run 49893962587 (locate on full movie); dialogue shots re-pinned from the movie audio each run",
+ "scene_search": true,
+ "scene_pad": 25,
+ "sync": false
 }

@@ -61,16 +61,41 @@ def main():
         smap = [None] * len(shots); keep = []
         plan_srcs = {"main": info}; plan_srcs.update(tpl.get("sources") or {})
         paths = {}
-        if (tpl.get("srt") or tpl.get("kw_captions")) and os.environ.get("SYNC", "1") != "0":   # exact dialogue seconds from the movie's own audio
+        if (tpl.get("srt") or tpl.get("kw_captions")) and tpl.get("sync", True) and os.environ.get("SYNC", "1") != "0":   # exact dialogue seconds from the movie's own audio
             try:
                 si = plan_srcs["main"]
                 Y.sync(si, tpl, shots, lambda: S.fetch_file(si, si.get("episode") if si.get("type") != "movie" else None, state, want_msg=True), W, log=log)
                 json.dump(state, open(S.STATE, "w"), indent=1)
             except Exception as e: log(f"Y:err {type(e).__name__} {str(e)[:150]}"); note(sync_err=str(e)[:200])
+        # SCENE SEARCH (BiBi Dec 17: scenes exactly like the reference): cut every scene the plan points to with a margin,
+        # then find each reference shot visually (CLIP + SIFT, exact 24 fps frame) inside those scene windows.
+        if tpl.get("scene_search") and os.environ.get("SCENE", "1") != "0":
+            pad = float(tpl.get("scene_pad", 25)); tsl = sorted(float(s["ts"]) for s in shots if s.get("ts") is not None)
+            wins_ = []
+            for t in tsl:
+                if wins_ and t - pad <= wins_[-1][1] + 5: wins_[-1][1] = max(wins_[-1][1], t + pad + 6)
+                else: wins_.append([max(0.0, t - pad), t + pad + 6])
+            jobs = [(a, b - a, f"{W}/{name}_scene_{k:02d}.mp4") for k, (a, b) in enumerate(wins_)]
+            log(f"SC:windows {len(jobs)} {int(sum(j[1] for j in jobs))}s")
+            try: made = set(asyncio.run(_stream_cut(plan_srcs["main"], jobs, state)))
+            except Exception as e: log(f"SC:err {type(e).__name__}"); made = set()
+            json.dump(state, open(S.STATE, "w"), indent=1)
+            best = [None] * len(shots)
+            for (a0, _, clip) in jobs:
+                if clip not in made: continue
+                for i, x in enumerate(L.locate(ref, tpl, clip, log=log, loose=True)):
+                    if not x: continue
+                    x["ts0"] = round(a0 + x["t"], 3)
+                    key_ = (x["ok"], x["score"], x.get("clip", 0))
+                    if best[i] is None or key_ > (best[i]["ok"], best[i]["score"], best[i].get("clip", 0)): best[i] = x
+            for i, x in enumerate(best):
+                if x and (x["ok"] or x["score"] >= 6):
+                    smap[i] = dict(x, plan=True, key="main"); 
+            log(f"SC:found {sum(1 for x in smap if x)}/{len(shots)} strong {sum(1 for x in best if x and x['ok'])}")
         # FAST PATH: a source whose every shot already has an exact second is never downloaded whole;
         # only those seconds are pulled from Telegram (tgstream). Telegram caps non-Premium speed, so this is minutes not hours.
         for k, si in plan_srcs.items():
-            idx = [i for i, s in enumerate(shots) if s.get("src", "main") == k]
+            idx = [i for i, s in enumerate(shots) if s.get("src", "main") == k and not smap[i]]
             if not idx or any(shots[i].get("ts") is None for i in idx): continue
             # plan seconds can be a little off: pull a safety window (win sec before and after) and pin the exact frame inside it
             wins = {i: float(shots[i].get("win", 0) or 0) for i in idx}
