@@ -20,6 +20,10 @@ on:
         description: "stop after this many plans (0 = all)"
         required: false
         default: "0"
+      only_name:
+        description: "only plans whose Drive file name contains this text"
+        required: false
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -96,6 +100,8 @@ jobs:
           WANT_ARTIFACT: ${{ inputs.want_artifact }}
           RETRY_FAILED: ${{ inputs.retry_failed }}
           MAX_ITEMS: ${{ inputs.max_items }}
+          ONLY_NAME: ${{ inputs.only_name }}
+          PLAN_RUN: "1"
         run: python -u scripts/plan_queue.py run
       - name: Save state + wipe
         if: always()
