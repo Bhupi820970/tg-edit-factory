@@ -191,10 +191,16 @@ def run():
     n = 0; halted = False
     blob = os.environ.get("PLAN_BLOB", "").strip()
     if blob:                                           # manual: one encrypted plan, no Drive
-        n += 1
-        ok, why, auth, cap = process(validate(json.loads(dec_bytes(blob.encode()))), None, n)
-        log(f"Q:{n}:{'done' if ok else 'fail:' + why}"); summary["done" if ok else "failed"] += 1
-        halted = auth or cap
+        data = json.loads(dec_bytes(blob.encode()))
+        batch = data if isinstance(data, list) else [data]       # several plans in one blob -> strictly one after another
+        for pl in batch[:8]:
+            n += 1
+            try: plan = validate(pl)
+            except Exception as e:
+                note(stage="queue", invalid=str(e)[:300]); summary["invalid"] += 1; log(f"Q:{n}:invalid"); continue
+            ok, why, auth, cap = process(plan, None, n)
+            log(f"Q:{n}:{'done' if ok else 'fail:' + why}"); summary["done" if ok else "failed"] += 1
+            if auth or cap: halted = True; break
     else:
         retry_failed = os.environ.get("RETRY_FAILED") == "1"
         d, files = list_drive()
