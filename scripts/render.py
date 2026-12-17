@@ -473,6 +473,31 @@ def build(srcs, song, plan, cat_entry, out_path):
     note(stage="render", total=round(total, 2), scenes=len(scenes), montage_cuts=len(grid) - 1, tempo=tempo)
     return total
 
+async def fetch_song(name, catalog):
+    """yt-dlp best audio for the plan's song name (args list, no shell, search text only) -> Music_Vault + catalog."""
+    import glob, re as _re
+    from common import tg_client, channels
+    q = _re.sub(r"[^\w\s().,&'-]", " ", str(name))[:150].strip()
+    if not q: return None
+    out = os.path.join(WORK, "song_dl")
+    try:
+        subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bestaudio", "-x", "--audio-format", "mp3", "--audio-quality", "0",
+                        "--match-filter", "duration > 60 & duration < 600", "-o", out + ".%(ext)s", "ytsearch1:" + q + " official audio"],
+                       capture_output=True, text=True, timeout=300)
+    except Exception as e:
+        note(stage="song", fetch_err=type(e).__name__); return None
+    f = glob.glob(out + ".mp3")
+    if not f: note(stage="song", fetch="miss"); log("G:miss"); return None
+    from seed_music import beat_drop
+    drop, tempo, dur = beat_drop(f[0])
+    c = await tg_client(); mv = (await channels(c))["Music_Vault"]
+    sid = "m%02d" % (1 + max([int(s["id"][1:]) for s in catalog["songs"] if str(s.get("id", ""))[1:].isdigit()] or [0]))
+    m = await c.send_file(mv, f[0], caption="#" + sid); await c.disconnect()
+    e = {"id": sid, "name": str(name)[:150], "tg_message_id": m.id, "vibe": "plan", "beat_drop_sec": drop, "tempo": tempo, "duration": dur, "source": "yt-dlp"}
+    catalog["songs"].append(e); save_enc("data/songs_catalog.enc", catalog); os.remove(f[0])
+    note(stage="song", fetched=sid); log("G:new")
+    return e
+
 async def tg_part(blob):
     from common import tg_client, channels
     from plan_tools import validate, add_history
@@ -485,7 +510,10 @@ async def tg_part(blob):
         entry = next((s for s in catalog["songs"] if norm(s["name"]) == nm), None) or \
                 next((s for s in catalog["songs"] if nm[:20] and nm[:20] in norm(s["name"])), None)
         if entry: note(stage="song", resolved_by_name=entry["id"]); log("G:name")
+    if entry is None and plan["song"].get("name"):    # not in the catalog yet: fetch the named song (never a random substitute)
+        entry = await fetch_song(plan["song"]["name"], catalog)
     if entry is None:
+        if plan["song"].get("name"): log("E:song"); raise RuntimeError("song not found")
         entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
     c = await tg_client(); ch = await channels(c)
     srcs = {}; servers = []

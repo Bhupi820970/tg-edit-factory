@@ -128,12 +128,14 @@
    "properties": {
     "lut_preset": {
      "enum": [
+      "punchy_cinematic",
       "anime_vibrant_sharp",
       "dark_teal_gold",
       "icy_blue_dark",
       "muted_minimal",
       "hdr_gaming",
-      "natural_clean"
+      "natural_clean",
+      "none"
      ]
     },
     "sharpen_strength": {
@@ -236,6 +238,14 @@
       "null"
      ],
      "maxLength": 150
+    },
+    "beat_drop_sec": {
+     "type": [
+      "number",
+      "null"
+     ],
+     "minimum": 0,
+     "maximum": 900
     }
    }
   },
@@ -244,6 +254,7 @@
    "properties": {
     "style": {
      "enum": [
+      "serif_keyword_glow",
       "multicolor_glow_pill",
       "minimal_white_center",
       "one_word_stroke",

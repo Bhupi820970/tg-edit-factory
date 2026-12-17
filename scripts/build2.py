@@ -11,6 +11,24 @@ SR = 48000
 YUNET = os.path.join(ROOT, "models", "face_detection_yunet_2023mar.onnx")
 QA = {"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}}
 
+# ---------------- colour grade ----------------
+# BiBi Dec 17: Money Talks v4 grade felt pale -> punchy cinematic is the default: deeper blacks, stronger contrast,
+# teal shadows / warm highlights, vibrance (skin-safe) and a soft highlight roll-off so faces/skies never clip.
+GRADES = {
+    "punchy_cinematic": ",eq=contrast=1.13:saturation=1.16:gamma=0.97,curves=master='0/0 0.07/0.035 0.5/0.5 0.93/0.955 1/0.985',"
+                        "colorbalance=rs=-0.06:gs=-0.01:bs=0.07:rm=0.015:bm=-0.015:rh=0.07:gh=0.015:bh=-0.07,vibrance=intensity=0.16",
+    "dark_teal_gold":   ",eq=contrast=1.15:saturation=1.10:gamma=0.95,curves=master='0/0 0.08/0.04 0.5/0.49 0.93/0.95 1/0.98',"
+                        "colorbalance=rs=-0.08:bs=0.09:rh=0.09:gh=0.03:bh=-0.09,vibrance=intensity=0.12",
+    "icy_blue_dark":    ",eq=contrast=1.12:saturation=1.0:gamma=0.95,colorbalance=rs=-0.05:bs=0.09:rm=-0.03:bm=0.05,vibrance=intensity=0.10",
+    "anime_vibrant_sharp": ",eq=contrast=1.08:saturation=1.30,vibrance=intensity=0.20",
+    "hdr_gaming":       ",eq=contrast=1.12:saturation=1.22:gamma=0.98,vibrance=intensity=0.22",
+    "natural_clean":    ",eq=contrast=1.06:saturation=1.06,vibrance=intensity=0.08",
+    "muted_minimal":    ",eq=contrast=1.04:saturation=0.92",
+    "none": "",
+}
+def grade_of(name):
+    return GRADES.get(str(name or "punchy_cinematic"), GRADES["punchy_cinematic"])
+
 # ---------------- layout ----------------
 def layout_for(mode, aspect=16 / 9, bar=0):
     """Skywalker whitebar_layout geometry on 2160x3840 canvas: uncropped plate centered, hook bar flush on top."""
@@ -377,7 +395,37 @@ def detect(img):
     _, f = _FD.detect(img)
     return [] if f is None else [tuple(float(v) for v in r[:4]) for r in f if r[14] >= 0.6]
 
+_RECT = {}
 def content_rect(src, start, dur, sw, sh):
+    """one picture rect per source: row variance over 16 frames across the film (graded bars are flat, not pure black),
+    cross-checked with cropdetect; every clip of the source uses the same rect -> same box, no bars, no side gaps."""
+    if src in _RECT: return _RECT[src]
+    try:
+        import cv2
+        try: L_ = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", src], text=True, timeout=30).strip())
+        except Exception: L_ = 0.0
+        ts_ = [L_ * (k + 0.5) / 16 for k in range(16)] if L_ > 120 else [start + dur * k / 6 for k in range(6)]
+        acc = None; aw = 480; ah = max(2, int(round(sh * aw / sw / 2)) * 2)
+        for t in ts_:
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0, t):.2f}", "-i", src, "-frames:v", "1", "-vf", f"scale={aw}:{ah}",
+                                  "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, timeout=60).stdout
+            if len(raw) < aw * ah: continue
+            f = np.frombuffer(raw[:aw * ah], np.uint8).reshape(ah, aw).astype(np.float32)
+            r_ = f.std(axis=1); acc = r_ if acc is None else np.maximum(acc, r_)
+        if acc is not None:
+            ys = np.where(acc > 6)[0]
+            if len(ys):
+                y0, y1 = int(ys.min() * sh / ah), int((ys.max() + 1) * sh / ah)
+                y0 = (y0 + 3) // 2 * 2; y1 = (y1 - 2) // 2 * 2; ch = y1 - y0
+                if sh * 0.5 < ch < sh - 12:
+                    _RECT[src] = (sw, ch, 0, y0); return _RECT[src]
+                if ch >= sh - 12:
+                    _RECT[src] = (sw, sh, 0, 0); return _RECT[src]
+    except Exception as e:
+        note(stage="rect", err=type(e).__name__)
+    _RECT[src] = _content_rect_cd(src, start, dur, sw, sh); return _RECT[src]
+
+def _content_rect_cd(src, start, dur, sw, sh):
     r = subprocess.run(["ffmpeg", "-ss", f"{start:.2f}", "-i", src, "-t", f"{min(dur, 6):.2f}", "-vf", "cropdetect=limit=20:round=2:reset=0",
                         "-an", "-f", "null", "-"], capture_output=True, text=True, timeout=120).stderr
     m = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r)
@@ -487,7 +535,7 @@ def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag,
         else:
             sc = max(bw / cw, bh / ch)
             vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
-                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
             mapped = [(t, [(f[0] * sc, f[1] * sc, f[2] * sc, f[3] * sc) for f in ff]) for t, ff in sm]
             info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "landscape", "faces": sum(len(ff) for _, ff in sm), "cut_faces": 0,
                          "map": (0, 1.0, 0, 0), "samples": mapped})
@@ -555,7 +603,8 @@ def build(srcs, song, plan, cat_entry, out_path):
     def subs_of(k):
         if k not in subs: subs[k] = R.get_subs(srcs[k], infos[k][0], plan)
         return subs[k]
-    grade = ""   # color grading/tints disabled per user preference
+    grade = grade_of(plan.get("grade"))   # punchy cinematic by default (BiBi Dec 17)
+    QA["grade"] = plan.get("grade") or "punchy_cinematic"
     sharp = min(1.5, max(0.0, float(plan.get("sharpen", 0.6))))
     # ---- dialogue blocks
     clips = []
@@ -678,7 +727,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             i = idx; k, s, m = clips[i]
             if m["en"] - m["st"] > dur_ + 0.01: m["en"] = m["st"] + dur_
             d = m["en"] - m["st"]; p = os.path.join(WORK, f"d{i}.mp4")
-            info = box_segment(srcs[k], m["st"], d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"d{i}", push=s.get("push_in") is not False)
+            info = box_segment(srcs[k], m["st"], d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"d{i}", push=s.get("push_in") is True)
             segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
             QA["faces"][f"block{s['order']}"] = [{"kind": x["kind"], "w": x["w"], "faces": x["faces"], "cut": x["cut_faces"]} for x in info]
             ws_clip = m["ws"] if m.get("ws") else words_of(vocals(srcs[k], m["st"], d))
@@ -704,22 +753,33 @@ def build(srcs, song, plan, cat_entry, out_path):
             tpos += d_real
         else:
             def _best_action_ts(src_p, t_hint, d_clip):
+                """+-20 s around the plan's time: the most kinetic piece that sits INSIDE one shot (no cut mid-clip)."""
+                def probe_(tc):
+                    n_ = 8; dd = d_clip + 0.25
+                    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{tc:.2f}", "-i", src_p, "-t", f"{dd:.2f}",
+                                          "-vf", f"fps={n_},scale=160:90,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=20).stdout
+                    nf = len(raw) // (160 * 90)
+                    if nf < 2: return None
+                    arr = np.frombuffer(raw[:nf * 160 * 90], np.uint8).reshape(nf, 90, 160).astype(np.float32)
+                    if float(arr.mean()) < 22.0: return None
+                    df = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
+                    cut = [i for i, v in enumerate(df) if v > max(28.0, 3.5 * float(np.median(df)))]
+                    calm = [v for i, v in enumerate(df) if i not in cut]
+                    return (float(np.mean(calm)) if calm else 0.0, [(i + 1) / n_ for i in cut])
                 try:
                     best_t, best_sc = max(0.0, t_hint), -1.0
-                    for off in (0.0, 5.0, -5.0, 12.0, -10.0, 20.0):
+                    for off in (0.0, 4.0, -4.0, 9.0, -9.0, 15.0, -15.0, 20.0, -20.0):
                         tc = max(1.0, t_hint + off)
-                        raw = subprocess.run(
-                            ["ffmpeg", "-v", "error", "-ss", f"{tc:.2f}", "-i", src_p, "-t", "0.5",
-                             "-vf", "fps=4,scale=160:90,format=gray", "-f", "rawvideo", "-"],
-                            capture_output=True, timeout=15).stdout
-                        nf = len(raw) // (160 * 90)
-                        if nf < 2: continue
-                        arr = np.frombuffer(raw[:nf * 160 * 90], np.uint8).reshape(nf, 90, 160).astype(np.float32)
-                        luma = float(arr.mean())
-                        if luma < 22.0: continue
-                        motion = float(np.abs(np.diff(arr, axis=0)).mean())
-                        if motion > best_sc:
-                            best_sc, best_t = motion, tc
+                        pr = probe_(tc)
+                        if pr is None: continue
+                        sc_, cuts_ = pr
+                        if cuts_:   # a hard cut inside: start right after it when the rest of the shot is long enough
+                            tc2 = tc + cuts_[-1] + 0.05
+                            pr2 = probe_(tc2)
+                            if pr2 is not None and not pr2[1]: tc, sc_, cuts_ = tc2, pr2[0], []
+                        sc_ = sc_ * (0.3 if cuts_ else 1.0)
+                        if sc_ > best_sc: best_sc, best_t = sc_, tc
+                        if best_sc > 9.0 and not cuts_ and abs(off) <= 4.0: break
                     return best_t
                 except Exception:
                     return max(0.0, t_hint)
@@ -846,7 +906,22 @@ def build(srcs, song, plan, cat_entry, out_path):
     def faces_at(tt):
         best = min(faces_tl, key=lambda z: abs(z[0] - tt), default=(0, []))
         return best[1] if abs(best[0] - tt) < 0.5 else []
+    if (plan.get("caption") or {}).get("style", "serif_keyword_glow") == "serif_keyword_glow" and not L["full"]:
+        try:
+            import kw_caps as KW
+            pr = KW.pic_rows(tl, bh)
+            cap_ = plan.get("caption") or {}
+            hl = {w: "#%02X%02X%02X" % _rgb((cap_.get("highlight_colors") or {}).get(str(w).upper(), KW.PALETTE[i % len(KW.PALETTE)]))
+                  if (cap_.get("highlight_colors") or {}).get(str(w).upper()) else KW.PALETTE[i % len(KW.PALETTE)]
+                  for i, w in enumerate(cap_.get("highlight_words") or [])}
+            def faces_px(tt):
+                return [(f[0] * 2, f[1] * 2, f[2] * 2, f[3] * 2) for f in faces_at(tt)]
+            QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr, faces_px, hl, CW, CH)
+            sky = True; log("CAP:kw")
+        except Exception as e:
+            note(stage="kwcaps", err=f"{type(e).__name__}: {str(e)[:300]}")
     try:
+        if sky: raise StopIteration
         import sys
         sys.path.insert(0, os.path.join(ROOT, "skycaps"))
         import dialogue_caps as DC
@@ -860,6 +935,8 @@ def build(srcs, song, plan, cat_entry, out_path):
             _recolor(ass, plan.get("caption") or {})
         if sky:   # full crisp mobile-readable Skywalker caption size
             pass
+    except StopIteration:
+        pass
     except Exception as e:
         note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
     if not sky:
@@ -878,7 +955,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     boxfx = "[0:v]split=2[bx0][v2];"   # clean cuts only (no bounce/shake/glitch)
     boxfx += "[bx0]null[box];"          # no white flash / flashback look (BiBi)
     bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=24:3,eq=brightness=-0.14:saturation=0.80:contrast=0.95,scale={CW}:{CH},setsar=1[bg];"
-          if (plan.get("background") or "blur") != "black_strict" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
+          if plan.get("background") == "blur" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +
           f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,setdar=9/16,fps={FPS},format=yuv420p[vout];"
           f"[1:a]alimiter=limit=0.95[aout]")
