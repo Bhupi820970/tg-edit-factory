@@ -201,8 +201,8 @@ def _pic_rows(cat, VH):
         for k in range(12):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * (k + 0.5) / 12)); ok, f = cap.read()
             if not ok: continue
-            r = f.max(axis=2).max(axis=1).astype(float); acc = r if acc is None else np.maximum(acc, r)
-        ys = np.where(acc > 28)[0]
+            r = f.astype(float).mean(axis=2).std(axis=1); acc = r if acc is None else np.maximum(acc, r)   # bars are flat (even after the grade)
+        ys = np.where(acc > 6)[0]
         return (int(ys.min()), int(ys.max()) + 1) if len(ys) else (0, VH)
     except Exception:
         return (0, VH)
