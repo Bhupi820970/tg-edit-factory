@@ -10,6 +10,8 @@ WORK = R.WORK
 SR = 48000
 YUNET = os.path.join(ROOT, "models", "face_detection_yunet_2023mar.onnx")
 QA = {"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}}
+CACHE_IN, CACHE_OUT = {}, {}     # Edit_Data_Vault: {src_key: {"subs", "blocks", "shots"}} (render.py loads/saves, fail-safe)
+def _co(k): return CACHE_OUT.setdefault(k, {"subs": [], "blocks": {}, "shots": []})
 
 # ---------------- colour grade ----------------
 # BiBi Dec 17: Money Talks v4 grade felt pale -> punchy cinematic is the default: deeper blacks, stronger contrast,
@@ -24,6 +26,13 @@ GRADES = {
     "hdr_gaming":       ",eq=contrast=1.12:saturation=1.22:gamma=0.98,vibrance=intensity=0.22",
     "natural_clean":    ",eq=contrast=1.06:saturation=1.06,vibrance=intensity=0.08",
     "muted_minimal":    ",eq=contrast=1.04:saturation=0.92",
+    # BiBi Dec 17 YT refs: Weathering-style rainy teal look (cyan cast, cool mids, soft bloom) and Firefly-Wedding night
+    # look (deep blue shadows/mids, crushed blacks, saturated crimson that survives the blue cast)
+    "weathering_teal_glow": ",eq=contrast=1.10:saturation=1.22:gamma=0.98,curves=master='0/0.02 0.08/0.06 0.5/0.5 0.92/0.95 1/0.985',"
+                        "colorbalance=rs=-0.10:gs=0.02:bs=0.09:rm=-0.07:gm=0.02:bm=0.05:rh=-0.02:gh=0.01:bh=0.03,vibrance=intensity=0.14,"
+                        "split[gw0][gw1];[gw1]gblur=sigma=14,eq=brightness=-0.06:contrast=1.2[gw2];[gw0][gw2]blend=all_mode=screen:all_opacity=0.16",
+    "night_blue_crimson": ",eq=contrast=1.16:saturation=1.20:gamma=0.94,curves=master='0/0 0.10/0.04 0.5/0.47 0.92/0.95 1/0.99',"
+                        "colorbalance=rs=-0.05:gs=-0.03:bs=0.16:rm=-0.07:gm=-0.05:bm=0.13:rh=0.03:gh=-0.01:bh=0.05,vibrance=intensity=0.22:rbal=1.6",
     "none": "",
 }
 def grade_of(name):
@@ -654,7 +663,13 @@ def build(srcs, song, plan, cat_entry, out_path):
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
     def subs_of(k):
-        if k not in subs: subs[k] = R.get_subs(srcs[k], infos[k][0], plan)
+        if k not in subs:
+            cs = (CACHE_IN.get(k) or {}).get("subs") or []
+            if cs:
+                subs[k] = [(float(a), float(b), str(t)) for a, b, t in cs]; log("VC:subs")
+            else:
+                subs[k] = R.get_subs(srcs[k], infos[k][0], plan)
+            if subs[k]: _co(k)["subs"] = [[round(a, 3), round(b, 3), t] for a, b, t in subs[k]]
         return subs[k]
     grade = grade_of(plan.get("grade"))   # punchy cinematic by default (BiBi Dec 17)
     QA["grade"] = plan.get("grade") or "punchy_cinematic"
@@ -664,6 +679,13 @@ def build(srcs, song, plan, cat_entry, out_path):
     for s in sorted(plan["scenes"], key=lambda s: s["order"]):
         k = key(s.get("episode")); Ls = subs_of(k)
         ap = R.ts(s["approx_time"]) if s.get("approx_time") else None
+        bk = s["dialogue_start_text"][:80] + "|" + (s.get("dialogue_end_text") or "")[:80]
+        try:
+            import vault_cache as VC
+            bk = VC.block_key(s["dialogue_start_text"], s.get("dialogue_end_text"))
+            hit = (CACHE_IN.get(k) or {}).get("blocks", {}).get(bk)
+            if hit: ap = float(hit[0]); log("VC:blk")       # known exact spot from an earlier render of this title
+        except Exception: log("VC:w:blk")
         cap = float(s.get("max_clip_sec") or 30)
         m = match_block(srcs[k], Ls, s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
         q = {"order": s["order"], "expected": (s["dialogue_start_text"] + " ... " + (s.get("dialogue_end_text") or ""))[:200],
@@ -688,6 +710,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                   "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
         if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
         QA["blocks"].append(q)
+        if m.get("st") is not None and not m.get("unverified"): _co(k)["blocks"][bk] = [round(float(m["st"]), 2), round(float(m["en"]), 2)]
         clips.append((k, s, m, q))
     log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
     n_req = len(plan["scenes"]); QA["preflight"] = {"requested": n_req, "resolved": len(clips),
@@ -781,7 +804,9 @@ def build(srcs, song, plan, cat_entry, out_path):
         try: dur_k = float(infos[k][0].get("format", {}).get("duration") or 0) or _src_len(srcs[k])
         except Exception: dur_k = _src_len(srcs[k])
         if ckind == "movie" and dur_k > 1800: return 60.0, min(dur_k - 300.0, dur_k * 0.92)
-        if dur_k > 900: return min(150.0, dur_k * 0.1), dur_k * 0.88
+        if dur_k > 900:
+            if ckind in ("anime", "series", "cartoon"): return min(90.0, dur_k * 0.06), dur_k * 0.88
+            return min(150.0, dur_k * 0.1), dur_k * 0.88
         return 0.0, dur_k * 0.88
     def _clamp(k, t, d):
         lo, hi = _safe(k)
@@ -830,6 +855,29 @@ def build(srcs, song, plan, cat_entry, out_path):
             for a_, b_ in speech_spans(caps, d_real): dlg_windows.append((tpos + a_, tpos + b_, 1.0))
             tpos += d_real
         else:
+            def _credit_text(arr, tc):
+                """OP/ED staff text drawn over animation: thin, high-contrast text rows that stay STILL while the picture moves.
+                anime/series only; stricter inside the usual OP window (2-7 min) and the ED tail."""
+                if ckind not in ("anime", "series", "cartoon"): return False
+                try:
+                    lo_s, hi_s = _safe_cur
+                    in_op = 100.0 <= tc <= 450.0 or tc >= hi_s - 30.0
+                    a0, a1 = arr[0], arr[-1]
+                    gx0 = np.abs(np.diff(a0, axis=1)) > 55; gx1 = np.abs(np.diff(a1, axis=1)) > 55
+                    still = gx0 & gx1 & (np.abs(a0[:, 1:] - a1[:, 1:]) < 6)       # same sharp edges in first + last frame
+                    rows = still.mean(axis=1) > (0.05 if in_op else 0.09)
+                    runs, n_ = 0, 0
+                    for r_ in list(rows) + [False]:
+                        if r_: n_ += 1
+                        else:
+                            if 2 <= n_ <= 9: runs += 1
+                            n_ = 0
+                    moving = float(np.abs(a0 - a1).mean()) > 6.0
+                    hit = runs >= (1 if in_op else 2) and moving
+                    if hit: log("MN:credtxt")
+                    return hit
+                except Exception:
+                    return False
             def _best_action_ts(src_p, t_hint, d_clip):
                 """+-20 s around the plan's time: the most kinetic piece that sits INSIDE one shot (no cut mid-clip)."""
                 def probe_(tc):
@@ -844,6 +892,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                     blk = float((mid < 25).mean()); bright = (mid > 190).mean(axis=1)
                     if float(mid.mean()) < 18.0 or float(mid.std()) < 6.0: return None          # black / flat
                     if blk > 0.75 and 0 < int((bright > 0.02).sum()) < 40: return None         # white text rows on black = credits
+                    if _credit_text(arr, tc): return None                                       # OP/ED credits text over picture
                     df = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
                     cut = [i for i, v in enumerate(df) if v > max(28.0, 3.5 * float(np.median(df)))]
                     calm = [v for i, v in enumerate(df) if i not in cut]
@@ -885,7 +934,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                     t = tt if tt is not None else _clamp(k, t, d)
                     log("MN:fresh")
                 QA.setdefault("montage_src_t", []).append(round(t, 1))
-                used_iv.append((k, t, t + d))
+                used_iv.append((k, t, t + d)); _co(k)["shots"].append(round(float(t), 2))
                 p = os.path.join(WORK, f"m{j}.mp4")
                 info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=False)
                 segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
@@ -950,13 +999,18 @@ def build(srcs, song, plan, cat_entry, out_path):
         mus = np.tile(mus, (reps, 1))
     mus = np.array(mus[:n], np.float32)
     if len(mus) < n: mus = np.concatenate([mus, np.zeros((n - len(mus), 2), np.float32)])
-    t = np.arange(n) / SR; wgt = np.zeros(n, np.float32); rp = 0.15
+    t = np.arange(n) / SR; wgt = np.zeros(n, np.float32)
+    att, rel = 0.30, 0.65            # BiBi Dec 17: music glides down before a line and eases back after it (no jumps)
+    def _ss(x): x = np.clip(x, 0, 1); return (x * x * (3 - 2 * x)).astype(np.float32)
     for a, b, kk in dlg_windows:
-        r = np.clip(np.minimum((t - (a - rp)) / rp, ((b + rp) - t) / rp), 0, 1) * kk
+        r = np.minimum(_ss((t - (a - att)) / att), _ss(((b + rel) - t) / rel)) * kk
         wgt = np.maximum(wgt, r)
     if mon_t0 and mon_t0 > 0.5:   # BiBi: song continuous from the start, LOW under the whole story part, full only on the montage
-        wgt = np.maximum(wgt, np.clip((mon_t0 + 0.25 - t) / 0.5, 0, 1).astype(np.float32))
+        wgt = np.maximum(wgt, _ss((mon_t0 + 0.06 - t) / 0.35))     # short clean rise INTO the drop
     gdb = mon_db + (dlg_db - mon_db) * wgt
+    if mon_t0 and mon_t0 > 0.5:   # beat-drop punch: +2 dB on the drop that settles over ~0.8 s (limiter/loudnorm keep it clean)
+        tp_ = np.clip(t - mon_t0, 0, None)
+        gdb = gdb + (2.0 * np.exp(-tp_ / 0.8) * (t >= mon_t0)).astype(np.float32)
     env = (10 ** (gdb / 20)).astype(np.float32)
     env *= np.clip(t / 0.4, 0, 1) * np.clip((total - t) / 1.2, 0, 1)
     dm0 = wgt >= 0.999
@@ -986,6 +1040,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     mix = dlg_ + mus
     wav = os.path.join(WORK, "mix.f32")
     mix.astype(np.float32).tofile(wav)
+    afin = loud_chain(wav)
     # ---- captions (Skywalker look) in the lower part of the box / just below it, never over faces
     ass = os.path.join(WORK, "caps.ass"); sky = False
     if L["full"]: pt, pb = int(CH * 0.54), int(CH * 0.70)      # ~55-65 % height, inside the picture
@@ -1046,7 +1101,7 @@ def build(srcs, song, plan, cat_entry, out_path):
           if plan.get("background") == "blur" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
     fc = (boxfx + bg + f"[bg][box]overlay={bx}:{by}[c2];" + (hook_f if hook_f else "[c2]null[c3];") +
           f"[{wm_out}]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,setdar=9/16,fps={FPS},format=yuv420p[vout];"
-          f"[1:a]alimiter=limit=0.95[aout]")
+          f"[1:a]{afin}[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
          "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-shortest", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "faster", "-threads", "0", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
@@ -1056,6 +1111,22 @@ def build(srcs, song, plan, cat_entry, out_path):
     note(stage="qa", **QA)
     note(stage="render", total=round(total, 2), blocks=len(clips), montage_cuts=len(grid) - 1, tempo=round(tempo, 1))
     return total
+
+def loud_chain(wav):
+    """two-pass loudnorm (EBU R128) -> -14 LUFS integrated, -1 dBTP, linear gain when possible; safe single-pass fallback"""
+    base = "loudnorm=I=-14:TP=-1:LRA=11"
+    tail = ",aresample=48000,alimiter=limit=0.89:attack=3:release=60:level=false"
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav,
+                            "-af", base + ":print_format=json", "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+        j = json.loads(r.stderr[r.stderr.rfind("{"):r.stderr.rfind("}") + 1])
+        mi, mtp, mlra, mth, off = (float(j[x]) for x in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"))
+        if not all(np.isfinite([mi, mtp, mlra, mth, off])) or mi < -70: raise ValueError("silent")
+        QA["audio"]["loudness_in_lufs"] = round(mi, 1); log("LN:2p")
+        return (f"{base}:measured_I={mi:.2f}:measured_TP={mtp:.2f}:measured_LRA={mlra:.2f}:measured_thresh={mth:.2f}"
+                f":offset={off:.2f}:linear=true" + tail)
+    except Exception:
+        log("LN:1p"); return base + tail
 
 def qa_frames(path, total, L):
     """visual QA: faces touching the box edges on frames every 2 s + contact sheet"""

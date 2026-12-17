@@ -473,6 +473,38 @@ def build(srcs, song, plan, cat_entry, out_path):
     note(stage="render", total=round(total, 2), scenes=len(scenes), montage_cuts=len(grid) - 1, tempo=tempo)
     return total
 
+def make_cover(path, total):
+    """best cover frame of the finished edit: sharp, contrasty, not dark, a clear face/character preferred, peak action ok.
+    -> (thumb.jpg 320 px for the Telegram video thumbnail, cover.jpg full res); (None, None) on any problem"""
+    try:
+        import cv2, numpy as np, build2 as B
+        best, best_sc = None, -1.0
+        t = 1.0; step = max(0.5, float(total) / 40.0)
+        while t < float(total) - 1.0:
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", "-vf", "scale=540:960",
+                                  "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], capture_output=True, timeout=30).stdout
+            if len(raw) >= 540 * 960 * 3:
+                img = np.frombuffer(raw[:540 * 960 * 3], np.uint8).reshape(960, 540, 3)
+                g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY); rows = np.where(g.mean(axis=1) > 14)[0]
+                if len(rows) > 60:
+                    pic = img[rows[0]:rows[-1] + 1]; pg = g[rows[0]:rows[-1] + 1]
+                    mean, sd = float(pg.mean()), float(pg.std())
+                    if mean > 35 and sd > 28:
+                        sharp = float(cv2.Laplacian(pg, cv2.CV_64F).var())
+                        sat = float(cv2.cvtColor(pic, cv2.COLOR_BGR2HSV)[..., 1].mean())
+                        faces = B.detect(pic)
+                        fsc = max([w_ * h_ for x_, y_, w_, h_ in faces], default=0) / float(pic.shape[0] * pic.shape[1])
+                        sc = min(sharp, 1500.0) / 1500.0 + sd / 80.0 + sat / 255.0 * 0.5 + (0.9 + min(fsc * 6, 0.6) if faces else 0.0)
+                        if sc > best_sc: best_sc, best = sc, t
+            t += step
+        if best is None: log("CV:none"); return None, None
+        cover, thumb = os.path.join(WORK, "cover.jpg"), os.path.join(WORK, "thumb.jpg")
+        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{best:.2f}", "-i", path, "-frames:v", "1", "-q:v", "2", cover])
+        run(["ffmpeg", "-y", "-v", "error", "-i", cover, "-vf", "scale=180:320", "-q:v", "4", thumb])
+        log("CV:ok"); return thumb, cover
+    except Exception as e:
+        log(f"CV:w:{type(e).__name__}"); return None, None
+
 async def fetch_song(name, catalog):
     """yt-dlp best audio for the plan's song name (args list, no shell, search text only) -> Music_Vault + catalog."""
     import glob, re as _re
@@ -527,10 +559,15 @@ async def tg_part(blob):
             ext = os.path.splitext(getattr(m.file, "name", None) or "x.mkv")[1] or ".mkv"
             srcs[k] = f"http://127.0.0.1:{port}/src_{k}{ext}"
     log("P:v" if os.environ.get("FULL_DL") == "1" else "P:stream")
+    import build2, vault_cache as VC
+    build2.CACHE_IN.clear(); build2.CACHE_OUT.clear()
+    try:
+        build2.CACHE_IN.update(await asyncio.wait_for(VC.load(c, plan, list(ids.keys())), 90))
+    except Exception as e:
+        log(f"VC:w:load:{type(e).__name__}")
     sm = await c.get_messages(ch["Music_Vault"], ids=int(entry["tg_message_id"]))
     song = os.path.join(WORK, "song.mp3"); await c.download_media(sm, file=song); log("P:s")
     out = "final.mp4"
-    import build2
     try:   # build runs in a worker thread so this loop keeps serving Telegram byte ranges to ffmpeg
         total = await asyncio.to_thread(build2.build, srcs, song, plan, entry, out)
     finally:
@@ -559,9 +596,22 @@ async def tg_part(blob):
             cut_at = cap_txt.rfind(" ", 0, 1021); cap_txt = cap_txt[:cut_at if cut_at > 800 else 1021].rstrip() + "…"
     if "Final_4K_Outputs" not in ch:
         log("E:nochan"); raise RuntimeError("output channel missing")
-    await c.send_file(ch["Final_4K_Outputs"], out, caption=cap_txt, supports_streaming=True,
-                      attributes=[types.DocumentAttributeVideo(duration=int(total), w=w, h=h, supports_streaming=True)])
-    await c.disconnect(); log("U:ok")
+    thumb, cover = make_cover(out, total)
+    vm = await c.send_file(ch["Final_4K_Outputs"], out, caption=cap_txt, supports_streaming=True, thumb=thumb,
+                           attributes=[types.DocumentAttributeVideo(duration=int(total), w=w, h=h, supports_streaming=True)])
+    log("U:ok")
+    if cover:   # full-size ready-to-post cover frame right under the video (Reels/Shorts/X cover)
+        try: await c.send_file(ch["Final_4K_Outputs"], cover, reply_to=vm.id, caption="Cover", force_document=False); log("U:cover")
+        except Exception as e: log(f"U:w:cover:{type(e).__name__}")
+    try:
+        saves = {k: VC.merge(build2.CACHE_IN.get(k), v) for k, v in build2.CACHE_OUT.items()}
+        for k, v in saves.items(): v["duration"] = None
+        await asyncio.wait_for(VC.save(c, plan, saves), 120)
+    except Exception as e:
+        log(f"VC:w:save:{type(e).__name__}")
+    await c.disconnect()
+    for f_ in (thumb, cover):
+        if f_ and os.path.exists(f_): os.remove(f_)
     hist = load_enc("data/history.enc", {})
     save_enc("data/history.enc", add_history(plan, hist))
     if data.get("artifact"):
