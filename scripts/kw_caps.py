@@ -84,7 +84,7 @@ def place(faces, bx, p0, p1, bw, tw, th, M=60):
         if ov < bo: best, bo = (x, y), ov
     return best[0], best[1], bo
 
-# BiBi Dec 18: selectable caption look (plan caption_engine.caption_fx / env CAPTION_FX). "current" = unchanged default.
+# BiBi Dec 18: selectable caption look (plan caption_engine.caption_fx / env CAPTION_FX). "current" = old heavy-glow look; default is now "minimal_pro" (BiBi picked option 4, Dec 18).
 FX = ("current", "soft_glow", "clean_shadow", "thin_outline", "minimal_pro", "cinematic_box")
 
 def _layers(fx, body, pos, sc):
@@ -111,11 +111,11 @@ def _layers(fx, body, pos, sc):
     return [f"{pos}{{\\bord11\\blur16\\shad0}}{body}",
             f"{pos}{{\\bord3\\shad5\\4c&H000000&\\3c&H101010&}}{legacy}"]
 
-def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, fx="current"):
+def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, fx="minimal_pro"):
     """words: [{'t0','t1','word'}] on the final timeline. box=(bx,by,bw,bh) canvas px, pic_rows=(r0,r1) inside the box.
     faces_at(t) -> [(x,y,w,h)] canvas px. highlight: {word: '#RRGGBB'}. Returns QA rows."""
     bx, by, bw, bh = box
-    fx = fx if fx in FX else "current"
+    fx = fx if fx in FX else "minimal_pro"
     p0, p1 = by + pic_rows[0], by + pic_rows[1]
     fs = max(64, min(118, int(round(bw * 0.05)), int((p1 - p0) * 0.14)))
     # real rendered extent: line box ~1.25*fs (ascenders+descenders) scaled by the 112% pop, + 2*(bord11+blur16) glow + shad5

@@ -52,7 +52,9 @@ def normalize_v2(p):
                 moments.append({"episode": ep(c.get("source_id")), "timestamp_or_dialogue": c.get("approx_time") or c["dialogue_start"],
                                 "dialogue": c["dialogue_start"]})
             for sl in b.get("shot_list") or []:
-                moments.append({"episode": ep(sl.get("source_id")), "timestamp_or_dialogue": sl["approx_time"], "hold_sec": sl.get("hold_sec")})
+                moments.append({"episode": ep(sl.get("source_id")), "timestamp_or_dialogue": sl["approx_time"], "hold_sec": sl.get("hold_sec"),
+                                "slow_mo": sl.get("slow_mo"), "zoom": sl.get("zoom") or "none", "transition": sl.get("transition") or "cut",
+                                "fx": sl.get("fx") or "none"})
             ap = b.get("approx_time")
             if ap and not b.get("shot_list"):   # pull montage shots around this time (±window)
                 hh, mm, ss = (int(x) for x in ap.split(":")); base = hh * 3600 + mm * 60 + ss
@@ -88,13 +90,15 @@ def normalize_v2(p):
                   "montage_db": a.get("montage_vol_db") if a.get("montage_vol_db") is not None else -3,
                   "drop_order": a.get("beat_drop_sync_block_order")},
         "caption": {"style": ce.get("style") or "serif_keyword_glow", "highlight_words": hlist, "highlight_colors": hcol, 
-                    "fx": ce.get("caption_fx") or "current", "hook_text": lay.get("pov_header_text") or "", "hook_sec": lay.get("pov_header_duration_sec") or 3.2},
+                    "fx": ce.get("caption_fx") or "minimal_pro", "hook_text": lay.get("pov_header_text") or "", "hook_sec": lay.get("pov_header_duration_sec") or 3.2},
         "effects": effects, "grade": cg.get("lut_preset") or "punchy_cinematic",
         "sharpen": cg.get("sharpen_strength") if cg.get("sharpen_strength") is not None else 0.6,
         "frame_mode": "zoom_crop" if lay.get("frame_mode") in ("fullscreen", "zoom_crop") else "landscape",   # default: full-width landscape, never cropped
         "top_hook": {"text": lay.get("top_bar_text") or lay.get("top_hook_text"), "style": lay.get("top_hook_style") or "white_box_above_video",
                      "duration": lay.get("top_hook_duration_sec") or "full_video"} if (lay.get("top_bar_text") or lay.get("top_hook_text")) else None,
         "publish_meta": p.get("publish_meta"), "background": lay.get("background") or "black",
+        "drop_grade": p.get("drop_grade") or (montage or {}).get("drop_grade"),
+        "drop_grade_at_sec": p.get("drop_grade_at_sec") if p.get("drop_grade_at_sec") is not None else (montage or {}).get("drop_grade_at_sec"),
     }
 
 def validate(plan):

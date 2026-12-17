@@ -419,7 +419,7 @@
        "null"
       ],
       "minimum": 3,
-      "maximum": 45
+      "maximum": 60
      },
      "cut_on_beats": {
       "type": [
@@ -518,7 +518,41 @@
           "null"
          ],
          "minimum": 0,
-         "maximum": 6
+         "maximum": 8
+        },
+        "slow_mo": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "minimum": 0.4,
+         "maximum": 1.0,
+         "description": "playback speed (<1 = slow motion, smooth motion-interpolated)"
+        },
+        "zoom": {
+         "enum": [
+          "in",
+          "out",
+          "none",
+          null
+         ]
+        },
+        "transition": {
+         "enum": [
+          "cut",
+          "flash",
+          "crossfade",
+          null
+         ],
+         "description": "how this shot enters from the previous one"
+        },
+        "fx": {
+         "enum": [
+          "none",
+          "strobe",
+          "chroma",
+          null
+         ]
         }
        }
       }
@@ -595,6 +629,31 @@
     "music_only"
    ],
    "description": "music_only = no dialogue: scene/montage shots cut on the song beats (YT anime edit style)"
+  },
+  "drop_grade": {
+   "enum": [
+    "punchy_cinematic",
+    "cool_steel_cinema",
+    "anime_vibrant_sharp",
+    "dark_teal_gold",
+    "icy_blue_dark",
+    "muted_minimal",
+    "hdr_gaming",
+    "natural_clean",
+    "weathering_teal_glow",
+    "night_blue_crimson",
+    "none"
+   ],
+   "description": "music_only: grade used from the beat drop to the end (intro keeps color_grade)"
+  },
+  "drop_grade_at_sec": {
+   "type": [
+    "number",
+    "null"
+   ],
+   "minimum": 0,
+   "maximum": 90,
+   "description": "optional video time of the grade shift; default = beat drop position in the edit"
   }
  }
 }

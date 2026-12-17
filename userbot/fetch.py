@@ -67,6 +67,14 @@ def query_variants(plan, ep):
     if ep is not None:
         s_num = int(plan.get("season") or 1); e_num = int(ep)
         cand.append(f"{base_ct} {tag} 1080p")      # bot searches filenames: ask for 1080p directly
+        # plan's own search_query (may carry an alternate / romaji title) is tried within the 3-DM cap;
+        # skipped when it is just the title again (then the old order stays exactly as before)
+        for sq in (plan.get("search_queries") or []):
+            csq = clean_title(sq)
+            csq = re.sub(r"\b(?:season|s)\s*0?\d+\b|\b(?:episode|ep|e)\s*0?\d+\b", " ", csq, flags=re.I)
+            csq = re.sub(r"\s+", " ", csq).strip()
+            if csq and norm(csq) != norm(base_ct) and not norm(csq).startswith(norm(base_ct)):
+                cand.append(_with_tag(csq, tag))
         cand.append(f"{base_ct} {tag}")
         cand.append(f"{base_ct} S{s_num}E{e_num:02d}")
         for sq in (plan.get("search_queries") or []):

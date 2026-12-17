@@ -602,7 +602,48 @@ def x_at(kf, t):
         if t0 <= t <= t1: return x0 + (x1 - x0) * (t - t0) / max(1e-3, t1 - t0)
     return kf[-1][1]
 
-def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag, push=False, ramp=False):
+XF_SEC = 0.30   # crossfade length (music_only shot transitions)
+
+def box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag, push=False, ramp=False,
+                slow=1.0, zoom="none", fx="none", tail=0.0):
+    slow = float(slow or 1.0)
+    if tail or slow < 0.999 or zoom in ("in", "out") or fx in ("strobe", "chroma"):
+        return _fx_segment(src, start, dur, sw, sh, L, grade, sharp, out, slow, zoom or "none", fx or "none", tail)
+    return _box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag, push, ramp)
+
+def _fx_segment(src, start, dur, sw, sh, L, grade, sharp, out, slow, zoom, fx, tail):
+    """music_only shot with per-shot FX. Output length = dur (+ tail frames kept for a crossfade into the next shot).
+    Full-width landscape letterbox like _box_segment: the picture is fitted, never cropped; zoom is a centred <=5% push."""
+    bw, bh = L["bw"], L["bh"]
+    out_len = dur + tail
+    src_len = out_len * slow + 0.05
+    rect = content_rect(src, start, src_len, sw, sh); cw, ch, cx, cy = rect
+    base = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
+            f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0")
+    N = max(1, int(round(out_len * FPS)))
+    post = ""
+    if zoom in ("in", "out"):
+        pr = f"(on/{max(1, N - 1)})" if zoom == "in" else f"(1-on/{max(1, N - 1)})"
+        post += (f",zoompan=z='1+0.05*{pr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={bw}x{bh}:fps={FPS}")
+    if fx == "strobe":     # brief white strobe pulses through the shot (buildup before the drop)
+        post += ",eq=brightness='if(lt(mod(t,0.16),0.045),0.45,0)':eval=frame"
+    elif fx == "chroma":   # chromatic aberration burst at the shot start
+        post += ",rgbashift=rh=14:bh=-14:rv=4:bv=-4:edge=smear,rgbashift=rh=0:bh=0:enable='gte(t,0.22)'"
+    speed = f"setpts=PTS/{slow:.4f}," if slow < 0.999 else ""
+    smooth = f"minterpolate=fps={FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1," if slow < 0.999 else ""
+    def vf(sm):
+        return f"{base},{sm}{speed}fps={FPS}{post},trim=end_frame={N},setpts=PTS-STARTPTS,fps={FPS},format=yuv420p"
+    cmd = lambda sm: ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{src_len:.3f}", "-i", src, "-vf", vf(sm),   # -t = input length
+                      "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out]
+    try:
+        run(cmd(smooth))
+        if not os.path.exists(out) or os.path.getsize(out) < 1000: raise RuntimeError("empty")
+    except Exception:
+        log("FX:mi:fb"); run(cmd(""))     # plain frame repeat slow-mo fallback
+    return [{"t0": 0.0, "t1": dur, "x": 0, "w": bw, "kind": "landscape", "faces": 0, "cut_faces": 0,
+             "map": (0, 1.0, 0, 0), "samples": []}]
+
+def _box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag, push=False, ramp=False):
     """one source span -> full box video. fullscreen: face-tracked 9:16 fill (no bands). landscape: full 16:9 width."""
     bw, bh = L["bw"], L["bh"]
     rect = content_rect(src, start, dur, sw, sh); cw, ch, cx, cy = rect
@@ -689,13 +730,40 @@ def _center_place(tw, th, lay, faces, locked=None):
 BED_BOOST_DB = 5.0          # added to the plan's dialogue-bed level (old bed felt too low, montage entry felt like a shock)
 SPEECH_OVER_MUSIC_DB = 5.0  # speech RMS stays >= this much above the ducked bed (was 9 dB)
 MON_MAX, MON_DEF = 15.0, 13.0
-MON_MAX_MUSIC_ONLY, MON_DEF_MUSIC_ONLY = 45.0, 20.0
+MON_MAX_MUSIC_ONLY, MON_DEF_MUSIC_ONLY = 60.0, 20.0
 HOLD_DEF, HOLD_MAX = 1.5, 2.0  # BiBi Dec 18: clip ends 1-2 s after the last planned line, then straight into the montage
 LEAD_MAX, LEAD_PAD = 1.0, 0.7  # clip starts ~0.7 s (max 1 s) before the first spoken word
 GAP_MAX = 3.5                 # a silent gap longer than this between two lines is tightened out
 PLAN_COVER_MIN = 0.5          # >= half of the planned words must really be heard in the cut clip (whisper)
 RISE_SEC = 1.6              # song glides from the steady medium bed to full over this long right before the montage
 # BiBi Dec 18: NO ducking under speech any more (user: ducking sounds awful) -> one steady medium bed until the montage.
+
+def _join_fx(meta, out):
+    """Join planned music_only shots keeping the planned timeline: 'flash' = short white flash on the incoming shot,
+    'crossfade' = dissolve using the tail frames rendered past the outgoing shot's end. Output length = sum of shot lengths."""
+    ins, fc, labels = [], [], []
+    for i, m_ in enumerate(meta):
+        ins += ["-i", m_["path"]]
+        n = max(1, int(round(m_["dur"] * FPS)))
+        nt = n + (int(round(m_["tail"] * FPS)) if m_["tail"] else 0)   # keep the tail frames rendered for a crossfade
+        f = f"[{i}:v]fps={FPS},setpts=PTS-STARTPTS,trim=end_frame={nt},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop={nt},trim=end_frame={nt},setpts=PTS-STARTPTS"
+        if i > 0 and m_["transition"] == "flash":
+            f += ",fade=t=in:st=0:d=0.12:color=white"
+        fc.append(f + f",fps={FPS},format=yuv420p[s{i}]")
+        labels.append(f"[s{i}]")
+    cur = labels[0]; acc = meta[0]["dur"] + meta[0]["tail"]
+    for i in range(1, len(meta)):
+        o = f"[j{i}]"
+        if meta[i]["transition"] == "crossfade" and meta[i - 1]["tail"]:
+            fc.append(f"{cur}{labels[i]}xfade=transition=fade:duration={XF_SEC}:offset={meta[i]['t0']:.3f},fps={FPS}{o}")
+            acc = meta[i]["t0"] + meta[i]["dur"] + meta[i]["tail"]
+        else:
+            fc.append(f"{cur}{labels[i]}concat=n=2:v=1:a=0,fps={FPS}{o}")
+        cur = o
+    total = sum(m_["dur"] for m_ in meta)
+    fc.append(f"{cur}trim=end={total:.3f},setpts=PTS-STARTPTS,fps={FPS},format=yuv420p[vout]")
+    run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex", ";".join(fc), "-map", "[vout]", "-an",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out])
 
 def build(srcs, song, plan, cat_entry, out_path):
     QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}})
@@ -908,11 +976,21 @@ def build(srcs, song, plan, cat_entry, out_path):
     MIN_GAP = 8.0   # BiBi Dec 17 (Gladiator fix): montage shots must be >= 8 s apart from every used clip -> no repeats
     def _free(k, t, d, gap=MIN_GAP):
         return all(not (kk == k and t < b + gap and t + d > a - gap) for kk, a, b in used_iv)
-    moments, holds = [], []
+    moments, holds, specs = [], [], []
     for mm in (fb.get("moments") or []):
         if mm.get("dialogue"): continue
         t = R.ts(mm["timestamp_or_dialogue"])
-        if t is not None: moments.append((key(mm.get("episode")), t)); holds.append(float(mm.get("hold_sec") or 0))
+        if t is not None:
+            moments.append((key(mm.get("episode")), t)); holds.append(float(mm.get("hold_sec") or 0))
+            specs.append({"slow_mo": mm.get("slow_mo"), "zoom": mm.get("zoom") or "none", "transition": mm.get("transition") or "cut",
+                          "fx": mm.get("fx") or "none"})
+    # music_only with a hold_sec on EVERY planned shot: the plan's own shot order + lengths drive the cuts exactly
+    explicit = bool(music_only and moments and len(holds) == len(moments) and all(h > 0 for h in holds))
+    drop_grade = plan.get("drop_grade") if music_only else None
+    if drop_grade and drop_grade not in GRADES: drop_grade = None
+    if plan.get("drop_grade_at_sec") is not None: drop_at = float(plan["drop_grade_at_sec"])
+    else: drop_at = (drop - offset) if music_only else None
+    shot_meta = []   # per rendered montage shot: transition in, output start/length
     if not moments: moments = [(c[0], c[2]["st"]) for c in clips]
     for kind, ordv, t0_, dur_, idx in plan_items:
         if kind == "d":
@@ -1020,7 +1098,12 @@ def build(srcs, song, plan, cat_entry, out_path):
                 except Exception:
                     return max(0.0, t_hint)
             if mon_t0 is None: mon_t0 = tpos
-            if any(h > 0 for h in holds) and len(grid) > 2:   # slower "scene" shots: plan hold_sec keeps one shot over several beats
+            if explicit and mon_it:
+                tot_h = sum(holds); sc_h = (mon_it[3] / tot_h) if tot_h > mon_it[3] + 0.05 else 1.0
+                grid = [mon_start]
+                for h_ in holds: grid.append(grid[-1] + h_ * sc_h)
+                log("MN:plan")
+            elif any(h > 0 for h in holds) and len(grid) > 2:   # slower "scene" shots: plan hold_sec keeps one shot over several beats
                 g_, i_, j_ = [grid[0]], 0, 0
                 while i_ < len(grid) - 1:
                     h_ = holds[j_] if j_ < len(holds) else 0.0
@@ -1033,6 +1116,27 @@ def build(srcs, song, plan, cat_entry, out_path):
                 if d < 0.2: continue
                 k, t = moments[j % len(moments)]
                 _safe_cur = _safe(k)
+                if explicit and j < len(moments):
+                    # planned shot: use the plan's exact time (no +-20 s "best action" relocation, no repeat shuffling)
+                    k, t = moments[j]
+                    d_j = grid[j + 1] - grid[j]
+                    if d_j < 0.2: continue
+                    sp_ = specs[j] if j < len(specs) else {}
+                    slow_ = float(sp_.get("slow_mo") or 1.0)
+                    nxt_tr = (specs[j + 1].get("transition") if j + 1 < len(specs) and j + 1 <= len(grid) - 2 else "cut") or "cut"
+                    tail_ = XF_SEC if nxt_tr == "crossfade" else 0.0
+                    t = max(0.0, float(t))
+                    g_ = grade
+                    if drop_grade and drop_at is not None and grid[j] >= drop_at - 0.05: g_ = grade_of(drop_grade)
+                    QA.setdefault("montage_src_t", []).append(round(t, 1))
+                    p = os.path.join(WORK, f"m{j}.mp4")
+                    info = box_segment(srcs[k], t, d_j, infos[k][1], infos[k][2], mode, "auto_face", L, g_, sharp, p, f"m{j}",
+                                       slow=slow_, zoom=sp_.get("zoom"), fx=sp_.get("fx"), tail=tail_)
+                    segs.append(p); add_shots(info, tpos, infos[k][1], infos[k][2])
+                    shot_meta.append({"path": p, "t0": tpos, "dur": d_j, "transition": sp_.get("transition") or "cut", "tail": tail_,
+                                      "grade_drop": g_ is not grade})
+                    tpos += d_j
+                    continue
                 if j >= len(moments):   # moments used up: spread fresh unique picks over the whole safe range (no +2.5 s loop)
                     lo_g, hi_g = _safe_cur
                     t = lo_g + ((j * 0.6180339887 + 0.137 * (j // len(moments))) % 1.0) * max(1.0, hi_g - lo_g - d)
@@ -1081,7 +1185,11 @@ def build(srcs, song, plan, cat_entry, out_path):
             log("VO:x")
         cue_q.append(q)
     QA["voiceover"] = cue_q
-    tl = os.path.join(WORK, "box_tl.mp4"); R.assemble(segs, tl); log("C:ok")
+    tl = os.path.join(WORK, "box_tl.mp4")
+    if shot_meta and len(shot_meta) == len(segs) and any(m_["transition"] in ("flash", "crossfade") for m_ in shot_meta):
+        _join_fx(shot_meta, tl); log("C:fx")
+    else:
+        R.assemble(segs, tl); log("C:ok")
     for p in segs: os.remove(p)
     try:
         tl_dur = float(subprocess.check_output(
@@ -1178,7 +1286,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                   for i, w in enumerate(cap_.get("highlight_words") or [])}
             def faces_px(tt):
                 return [(f[0] * 2, f[1] * 2, f[2] * 2, f[3] * 2) for f in faces_at(tt)]
-            QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr, faces_px, hl, CW, CH, fx=cap_.get("fx") or os.environ.get("CAPTION_FX") or "current")
+            QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr, faces_px, hl, CW, CH, fx=cap_.get("fx") or os.environ.get("CAPTION_FX") or "minimal_pro")
             sky = True; log("CAP:kw")
         except Exception as e:
             note(stage="kwcaps", err=f"{type(e).__name__}: {str(e)[:300]}")
