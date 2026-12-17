@@ -518,13 +518,22 @@ async def fetch_song(name, catalog):
     q = _re.sub(r"[^\w\s().,&'-]", " ", str(name))[:150].strip()
     if not q: return None
     out = os.path.join(WORK, "song_dl")
-    try:
-        subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bestaudio", "-x", "--audio-format", "mp3", "--audio-quality", "0",
-                        "--match-filter", "duration > 60 & duration < 600", "-o", out + ".%(ext)s", "ytsearch1:" + q + " official audio"],
-                       capture_output=True, text=True, timeout=300)
-    except Exception as e:
-        note(stage="song", fetch_err=type(e).__name__); return None
-    f = glob.glob(out + ".mp3")
+    # GitHub runners are often blocked by YouTube on the default client: retry alternate queries/clients before giving up
+    tries = [
+        ["ytsearch1:" + q + " official audio"],
+        ["ytsearch3:" + q],
+        ["--extractor-args", "youtube:player_client=android", "ytsearch3:" + q],
+    ]
+    f = []
+    for extra in tries:
+        try:
+            subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bestaudio", "-x", "--audio-format", "mp3", "--audio-quality", "0",
+                            "--match-filter", "duration > 45 & duration < 900", "-o", out + ".%(ext)s", *extra],
+                           capture_output=True, text=True, timeout=300)
+        except Exception as e:
+            note(stage="song", fetch_err=type(e).__name__); continue
+        f = glob.glob(out + ".mp3")
+        if f: break
     if not f: note(stage="song", fetch="miss"); log("G:miss"); return None
     from seed_music import beat_drop
     drop, tempo, dur = beat_drop(f[0])

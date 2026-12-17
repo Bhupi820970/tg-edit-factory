@@ -188,7 +188,7 @@ def run():
     from common import load_enc, save_enc, note, write_report, dec_bytes
     from plan_tools import extract_json, validate, is_duplicate
     summary = {"done": 0, "failed": 0, "dup": 0, "invalid": 0}
-    n = 0; halted = False
+    n = 0; halted = False; fail_notes = []   # blob batches never filled this -> UnboundLocalError turned the run red
     blob = os.environ.get("PLAN_BLOB", "").strip()
     if blob:                                           # manual: one encrypted plan, no Drive
         data = json.loads(dec_bytes(blob.encode()))

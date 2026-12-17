@@ -148,7 +148,7 @@ def sub_cands(L, text, ap, win=240):
             if use_win is not None and ap is not None and not (ap - use_win <= a <= ap + use_win): continue
             for k in (1, 2, 3):
                 if i + k > len(L): break
-                if k > 1 and L[i + k - 1][0] - L[i + k - 2][1] > 3.0: break
+                if k > 1 and L[i + k - 1][0] - L[i + k - 2][1] > 8.0: break   # split lines ("And I... / am... / Iron Man.") keep short pauses
                 txt = norm(" ".join(x[2] for x in L[i:i + k]))
                 sc = fuzz.ratio(c, txt)
                 if len(txt) > len(c) and len(c) >= 6: sc = max(sc, fuzz.partial_ratio(c, txt) - 3)
@@ -232,7 +232,8 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
     for s1, a1, b1 in S:
         for s2, a2, b2 in E:
             if b2 < a1: continue
-            if L[b2][1] - L[a1][0] > cap + 4: continue
+            span_lim = max(cap + 4, 48.0) if (s1 >= 90 and s2 >= 90) else cap + 4   # strong start+end match: keep a dramatic pause inside the speech
+            if L[b2][1] - L[a1][0] > span_lim: continue
             dist = abs(L[a1][0] - ap) if ap is not None else 0
             pairs.append((-(s1 + s2), dist, a1, b1, a2, b2, s1, s2))
     pairs.sort()
@@ -252,13 +253,13 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             ok = rs >= 0.55 and re_ >= 0.55 and i0 is not None and j1 is not None and j1 >= i0
             if ok:
                 st = t0 + ws[i0][0] - float(pad[0]); en = t0 + ws[j1][1] + float(pad[-1])
-                if en - st > cap: en = st + cap
+                if en - st > cap and not (s1 >= 90 and s2 >= 90 and en - st <= 48.0): en = st + cap
                 heard = " ".join(w[2] for w in ws if t0 + w[0] >= st - 0.05 and t0 + w[1] <= en + 0.05)
                 return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
                         "tried": tried, "verified": True, "method": "subtitle+vocals", "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": heard[:300]}
             if unv is None and s1 >= 78 and s2 >= 78:
                 st = max(0.0, L[a1][0] - float(pad[0])); en = L[b2][1] + float(pad[-1])
-                if en - st > cap: en = st + cap
+                if en - st > cap and not (s1 >= 90 and s2 >= 90 and en - st <= 48.0): en = st + cap
                 unv = {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
                        "cues": cue_times(L, a1, b2, st), "verified": False, "unverified": True, "method": "subtitle_only",
                        "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": " ".join(w[2] for w in ws)[:300]}
@@ -274,13 +275,14 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             a1, b2 = S_best[1], S_best[2]
             # BiBi Dec 17 (Gladiator fix): a long speech must not be cut to ~10 s -> run to the best end-line match after
             # the start (whole track), else keep the continuous speech run (gaps < 2.5 s) up to min(cap, 25 s)
-            ends = [e for e in (E or []) if e[1] >= a1 and e[0] >= 72 and L[e[2]][1] - L[a1][0] <= cap + 4] if end_txt else []
+            ends = [e for e in (E or []) if e[1] >= a1 and e[0] >= 72 and L[e[2]][1] - L[a1][0] <= max(cap + 4, 48.0)] if end_txt else []
             if ends:
                 b2 = max(b2, max(ends, key=lambda e: (e[0], -e[1]))[2])
             else:
                 lim = min(cap, 25.0)
                 while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim and L[b2 + 1][0] - L[b2][1] < 2.5: b2 += 1
-            st = max(0.0, L[a1][0] - float(pad[0])); en = min(st + cap, L[b2][1] + float(pad[-1]))
+            st = max(0.0, L[a1][0] - float(pad[0])); en = L[b2][1] + float(pad[-1])
+            if en - st > cap and not (ends and en - st <= 48.0): en = st + cap
             return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st),
                     "verified": False, "unverified": True, "method": "subtitle_start_only",
                     "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": "", **extra}
@@ -709,7 +711,12 @@ def build(srcs, song, plan, cat_entry, out_path):
             want = [norm(w) for w in (s["dialogue_start_text"] + " " + (s.get("dialogue_end_text") or "")).split()]
             got = [norm(w) for w in heard.split()]
             sim = difflib.SequenceMatcher(None, want, got, autojunk=False).find_longest_match(0, len(want), 0, len(got)).size / max(1, min(len(want), 6))
-            if sim < 0.5 and m.get("method") not in ("relaxed_transcript", "clean_fallback_pm20"):
+            sub_txt = m.get("matched") or ""
+            sub_sim = difflib.SequenceMatcher(None, want, [norm(w) for w in sub_txt.split() if norm(w)], autojunk=False).find_longest_match(0, len(want), 0, len([norm(w) for w in sub_txt.split() if norm(w)])).size / max(1, min(len(want), 6)) if sub_txt else 0.0
+            strong_sub = m.get("method") in ("subtitle_only", "subtitle_start_only") and sub_sim >= 0.5
+            if strong_sub:
+                log("M:subtrust")   # subtitle text itself is the plan line: whisper miss / pause must not throw it away
+            elif sim < 0.5 and m.get("method") not in ("relaxed_transcript", "clean_fallback_pm20"):
                 q.update({"why_first": "wrong_scene", "sim": round(sim, 2)}); log("M:wrong:retry")
                 if ap is not None:
                     m = relaxed_or_fallback(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
