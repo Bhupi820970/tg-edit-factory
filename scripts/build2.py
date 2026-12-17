@@ -668,7 +668,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             if cs:
                 subs[k] = [(float(a), float(b), str(t)) for a, b, t in cs]; log("VC:subs")
             else:
-                subs[k] = R.get_subs(srcs[k], infos[k][0], plan)
+                subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
             if subs[k]: _co(k)["subs"] = [[round(a, 3), round(b, 3), t] for a, b, t in subs[k]]
         return subs[k]
     grade = grade_of(plan.get("grade"))   # punchy cinematic by default (BiBi Dec 17)

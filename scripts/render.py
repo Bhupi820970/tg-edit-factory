@@ -43,8 +43,16 @@ def ts(s):
     return int(h or 0) * 3600 + int(mi) * 60 + int(se) + (float("0." + fr) if fr else 0)
 
 # ---------- subtitles ----------
-def get_subs(src, info, plan):
-    if str(src).startswith("http"):   # streaming: embedded subs would need the whole file -> scenes are found by whisper on the plan windows
+def get_subs(src, info, plan, k=None):
+    """priority: OpenSubtitles (fast, works for streamed sources too) -> embedded text track -> whisper (full files only)."""
+    stream = str(src).startswith("http")
+    try:
+        import opensubtitles as OS
+        L = OS.fetch_subs(plan, k)
+        if L: return L
+    except Exception as e:
+        log(f"OS:w:{type(e).__name__}")
+    if stream:   # streaming: embedded subs would need the whole file -> scenes are found by whisper on the plan windows
         log("S:stream"); return []
     import pysubs2
     text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
@@ -56,8 +64,6 @@ def get_subs(src, info, plan):
         idx = [s["index"] for s in info["streams"]].index(subs[0]["index"])
         run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", f"0:{subs[0]['index']}", out])
         log("S:emb")
-    elif os.environ.get("OPENSUBTITLES_API_KEY") and opensubs(plan, out):
-        log("S:os")
     else:
         whisper(src, out); log("S:wh")
     ev = pysubs2.load(out)
@@ -294,7 +300,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     scenes = []; notes = []; modes = []; zc = []
     for s in sorted(plan["scenes"], key=lambda s: s["order"]):
         k = key(s.get("episode"))
-        if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+        if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan, k)
         L = subs[k]
         ap = ts(s["approx_time"]) if s.get("approx_time") else None
         sc1, r1 = find_line(L, s["dialogue_start_text"])
@@ -340,12 +346,12 @@ def build(srcs, song, plan, cat_entry, out_path):
     for mm in (fb.get("moments") or plan.get("montage_moments") or []):
         k = key(mm.get("episode")); t = ts(mm["timestamp_or_dialogue"])
         if t is None or mm.get("dialogue"):
-            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan, k)
             ap = t
             _, r = find_line(subs[k], mm.get("dialogue") or mm["timestamp_or_dialogue"], *( (ap - 180, ap + 180) if ap is not None else (0.0, 1e9)))
             if r: t = subs[k][r[0]][0]
         if t is None:
-            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan)
+            if k not in subs: subs[k] = get_subs(srcs[k], infos[k][0], plan, k)
             _, r = find_line(subs[k], mm["timestamp_or_dialogue"])
             if r: t = subs[k][r[0]][0]
         if t is not None: moments.append((k, t))

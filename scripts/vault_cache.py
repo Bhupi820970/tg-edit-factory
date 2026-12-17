@@ -11,9 +11,35 @@ def src_key(plan, k):
     base = norm(plan.get("title") or "") + "|" + str(plan.get("year") or "") + "|" + str(plan.get("season") or "") + "|" + str(k)
     return hashlib.sha1(base.encode()).hexdigest()[:16]
 
-def topic_title(plan):
+def _base(plan):
     t = re.sub(r"\s+", " ", str(plan.get("title") or "untitled")).strip()[:90]
     return t + (f" ({plan['year']})" if plan.get("year") else "")
+
+def _int(x):
+    try: return int(x)
+    except Exception: return None
+
+def topic_title(plan):
+    """clean searchable topic: 'Title (Year)' for movies; 'Title (Year) S01E01' (single episode) or
+    'Title (Year) S01' (multi-episode plan) for series/anime/cartoons; no '(Year)' when year is unknown."""
+    base = _base(plan)
+    ct = str(plan.get("content_type") or "").lower(); kind = str(plan.get("kind") or "").lower()
+    eps = [_int(e) for e in (plan.get("episodes") or []) if _int(e) is not None]
+    sea = _int(plan.get("season"))
+    if ct == "movie" and not eps: return base
+    if not (eps or sea is not None or ct in ("series", "anime", "cartoon") or kind in ("series", "anime", "cartoon")):
+        return base
+    if sea is None and not eps: return base
+    sea = 1 if sea is None else sea
+    if len(eps) == 1: return f"{base} S{sea:02d}E{eps[0]:02d}"
+    return f"{base} S{sea:02d}"
+
+def topic_names(plan):
+    """preferred name first, then legacy names ('Title (Year)', bare 'Title') so older caches are never orphaned."""
+    out = []
+    for n in (topic_title(plan), _base(plan), re.sub(r"\s+", " ", str(plan.get("title") or "untitled")).strip()[:90]):
+        if n and n not in out: out.append(n)
+    return out
 
 def block_key(start_txt, end_txt):
     return norm(start_txt or "")[:80] + "|" + norm(end_txt or "")[:80]
@@ -38,15 +64,18 @@ async def load(c, plan, keys):
     try:
         ch = await _vault(c)
         if ch is None: log("VC:w:novault"); return {}
-        tid = (await _topics(c, ch)).get(topic_title(plan))
-        if not tid: log("VC:miss"); return {}
+        tops = await _topics(c, ch)
+        tids = [tops[n] for n in topic_names(plan) if tops.get(n)]
+        if not tids: log("VC:miss"); return {}
         want = {f"tgef_cache_{src_key(plan, k)}.json": k for k in keys}
-        async for m in c.iter_messages(ch, reply_to=tid, limit=200):
-            fn = getattr(getattr(m, "file", None), "name", None)
-            if fn in want and want[fn] not in out and (m.file.size or 0) < 8 * 2**20:
-                b = io.BytesIO(); await c.download_media(m, file=b)
-                d = json.loads(b.getvalue().decode())
-                if isinstance(d, dict) and d.get("v") == VER: out[want[fn]] = d
+        for tid in tids:    # preferred topic first; legacy topics fill anything still missing (newest file wins)
+            if len(out) == len(want): break
+            async for m in c.iter_messages(ch, reply_to=tid, limit=200):
+                fn = getattr(getattr(m, "file", None), "name", None)
+                if fn in want and want[fn] not in out and (m.file.size or 0) < 8 * 2**20:
+                    b = io.BytesIO(); await c.download_media(m, file=b)
+                    d = json.loads(b.getvalue().decode())
+                    if isinstance(d, dict) and d.get("v") == VER: out[want[fn]] = d
         log(f"VC:hit:{len(out)}")
     except Exception as e:
         log(f"VC:w:load:{type(e).__name__}"); return {}
@@ -59,7 +88,9 @@ async def save(c, plan, caches):
         ch = await _vault(c)
         if ch is None: log("VC:w:novault"); return
         from telethon import functions
-        tt = topic_title(plan); tid = (await _topics(c, ch)).get(tt)
+        tt = topic_title(plan); tops = await _topics(c, ch); tid = tops.get(tt)
+        if not tid:   # keep writing into an existing legacy topic of this title (nothing gets split or orphaned)
+            tt = next((n for n in topic_names(plan) if tops.get(n)), tt); tid = tops.get(tt)
         if not tid:
             upd = await c(functions.messages.CreateForumTopicRequest(peer=ch, title=tt, random_id=random.getrandbits(63)))
             for u in getattr(upd, "updates", []):
