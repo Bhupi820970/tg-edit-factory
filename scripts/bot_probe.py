@@ -3,7 +3,7 @@ import os, sys, re, asyncio, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import log, tg_client, norm
 
-QUERIES = [q for q in (os.environ.get("PROBE_QUERIES") or "Hotaru no Yomeiri|Avengers Endgame 2019").split("|") if q.strip()][:2]
+QUERIES = [q for q in (os.environ.get("PROBE_QUERIES") or "Firefly Wedding|Avengers Endgame 2019").split("|") if q.strip()][:2]
 
 async def resolve(c, b):
     if not b.lower().startswith("name:"):
@@ -22,7 +22,9 @@ def summarize(m):
     ents = sum(1 for e in (m.entities or []) if "start=" in (getattr(e, "url", "") or ""))
     vid = 1 if (m.document and (m.document.mime_type or "").startswith("video")) else 0
     join = 1 if re.search(r"join|subscribe|channel", " ".join(btns) + " " + (m.message or ""), re.I) else 0
-    return {"urls": urls + ents, "cbs": cbs, "vid": vid, "join": join, "btns": btns[:8], "text": (m.message or "")[:160]}
+    fileish = sum(1 for t in btns if re.search(r"\d+(?:\.\d+)?\s*(?:GB|MB)|\b(?:mkv|mp4|1080p|2160p|4k)\b", t, re.I))
+    nav = sum(1 for t in btns if re.search(r"next|page|language|quality|season|send all", t, re.I))
+    return {"urls": urls + ents, "cbs": cbs, "vid": vid, "join": join, "fileish": fileish, "nav": nav, "btns": btns[:8], "text": (m.message or "")[:160]}
 
 async def main():
     c = await tg_client(); out = []
@@ -42,8 +44,8 @@ async def main():
                         break
                 if not got: log(f"P:b{bi}:q{qi}:noreply"); out.append(f"Bot {bi} ({getattr(e, 'username', '')}) q{qi}: koi reply nahi"); continue
                 s = [summarize(m) for m in got]
-                tot = {k: sum(x[k] for x in s) for k in ("urls", "cbs", "vid", "join")}
-                log(f"P:b{bi}:q{qi}:msgs={len(s)}:links={tot['urls']}:cb={tot['cbs']}:vid={tot['vid']}:join={tot['join']}")
+                tot = {k: sum(x[k] for x in s) for k in ("urls", "cbs", "vid", "join", "fileish", "nav")}
+                log(f"P:b{bi}:q{qi}:msgs={len(s)}:links={tot['urls']}:cb={tot['cbs']}:vid={tot['vid']}:join={tot['join']}:file={tot['fileish']}:nav={tot['nav']}")
                 out.append(f"Bot {bi} ({getattr(e, 'username', '')}) '{q}': {len(s)} msgs, links {tot['urls']}, buttons {tot['cbs']}, video {tot['vid']}, join {tot['join']} | " +
                            " / ".join((x["text"][:80] + " " + ", ".join(x["btns"][:4])) for x in s[:2]))
                 await asyncio.sleep(20)
