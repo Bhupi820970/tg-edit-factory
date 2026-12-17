@@ -557,6 +557,8 @@ async def tg_part(blob):
         cap_txt = "\n\n".join(x.strip() for x in parts if x and x.strip())
         if len(cap_txt) > 1024:
             cut_at = cap_txt.rfind(" ", 0, 1021); cap_txt = cap_txt[:cut_at if cut_at > 800 else 1021].rstrip() + "…"
+    if "Final_4K_Outputs" not in ch:
+        log("E:nochan"); raise RuntimeError("output channel missing")
     await c.send_file(ch["Final_4K_Outputs"], out, caption=cap_txt, supports_streaming=True,
                       attributes=[types.DocumentAttributeVideo(duration=int(total), w=w, h=h, supports_streaming=True)])
     await c.disconnect(); log("U:ok")

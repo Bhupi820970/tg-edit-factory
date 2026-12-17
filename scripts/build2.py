@@ -53,12 +53,13 @@ def pcm(src, start, dur, sr=16000, ch=1, af=None):
 _M = {}
 class W(str):
     raw = ""
-def words_of(arr, model="small.en"):
+def words_of(arr, model="small.en", vad=True):
     from faster_whisper import WhisperModel
     if model not in _M:
         _M[model] = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
-    segs, _ = _M[model].transcribe(arr, word_timestamps=True, vad_filter=True, beam_size=3, language="en",
-                                   condition_on_previous_text=False, vad_parameters={"min_silence_duration_ms": 300})
+    kw = {"vad_filter": True, "vad_parameters": {"min_silence_duration_ms": 300}} if vad else {"vad_filter": False}
+    segs, _ = _M[model].transcribe(arr, word_timestamps=True, beam_size=3, language="en",
+                                   condition_on_previous_text=False, **kw)
     out = []
     for s_ in segs:
         for w in (s_.words or []):
@@ -142,9 +143,9 @@ def sub_cands(L, text, ap, win=240):
                 key = (i, i + k - 1)
                 if sc >= 72 and sc > out.get(key, 0): out[key] = sc
         return [(sc, a, b) for (a, b), sc in out.items()]
-    res = _scan(win)
-    if not res and win is not None and ap is not None:
-        res = _scan(None)   # fallback: search full movie subtitles if approx_time was off
+    res = _scan(None)       # whole subtitle track: AI timestamps can be minutes off
+    if ap is not None and win is not None:
+        res = [(min(100, sc + 4) if ap - win <= L[a][0] <= ap + win else sc, a, b) for sc, a, b in res]
     return res
 
 def closest_lines(L, text, ap, n=3, win=240):
@@ -266,12 +267,52 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
                     "verified": False, "unverified": True, "method": "subtitle_start_only",
                     "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": "", **extra}
     if ap is not None:
-        st = max(0.0, float(ap) - float(pad[0])); dur_fb = min(cap, 9.0); en = st + dur_fb
-        ws_fb = words_of(vocals(src, st, dur_fb))
-        return {"st": st, "en": en, "ws": ws_fb, "caption": [w[2].raw for w in ws_fb],
-                "verified": False, "unverified": True, "method": "approx_time_whisper",
-                "matched": "", "heard": " ".join(w[2] for w in ws_fb)[:300], **extra}
+        fb_ = relaxed_or_fallback(src, start_txt, end_txt, ap, pad, cap)
+        fb_.update(extra); return fb_
     return {"verified": False, "npairs": len(pairs), **extra}
+
+def relaxed_or_fallback(src, start_txt, end_txt, ap, pad, cap):
+    """never drop a requested block: (1) relaxed in-order fuzzy match of the line in the demucs-vocals transcript
+    of ap+-120 s (cached chunks), (2) else the spoken run nearest approx_time inside ap+-20 s."""
+    es = toks(start_txt); ee = toks(end_txt or "")
+    ws = vwords(src, ap - 120, ap + 120) if ap is not None else []
+    best = None
+    for rs, i0, j0 in seq_scores(es, ws, 0, len(ws)):
+        need = 0.5 if len(es) <= 3 else 0.4
+        if rs < need: continue
+        cand = (rs, -abs(ws[i0][0] - ap), i0, j0)
+        if best is None or cand > best: best = cand
+    if best:
+        rs, _, i0, j1 = best
+        hi = [q for q in range(i0, len(ws)) if ws[q][1] <= ws[i0][0] + min(cap, 14.0)]
+        if ee:
+            e_ = [e for e in seq_scores(ee, ws, i0, (hi[-1] + 1) if hi else i0 + 1) if e[0] >= 0.4 and e[2] is not None]
+            if e_: j1 = max(e_, key=lambda e: (e[0], e[2]))[2]
+        q = j1
+        while q + 1 < len(ws) and ws[q + 1][0] - ws[q][1] < 0.7 and ws[q + 1][1] - ws[i0][0] <= min(cap, 12.0): q += 1
+        j1 = max(j1, q) if not ee else j1
+        st = max(0.0, ws[i0][0] - float(pad[0])); en = min(st + cap, ws[j1][1] + float(pad[-1]))
+        seg = [(a - st, b - st, w) for a, b, w in ws[i0:j1 + 1]]
+        log("M:rx")
+        return {"st": st, "en": en, "ws": seg, "caption": [w[2].raw for w in seg], "heard": " ".join(w[2] for w in seg)[:300],
+                "verified": False, "unverified": True, "method": "relaxed_transcript", "score": round(rs, 2), "matched": ""}
+    near = [w for w in ws if ap - 20 <= w[0] <= ap + 20]
+    runs, cur = [], []
+    for w in near:
+        if cur and w[0] - cur[-1][1] > 0.8: runs.append(cur); cur = []
+        cur.append(w)
+    if cur: runs.append(cur)
+    runs = [r for r in runs if len(r) >= 3] or runs
+    if runs:
+        r = min(runs, key=lambda r: abs(r[0][0] - ap))
+        st = max(0.0, r[0][0] - float(pad[0])); en = min(st + min(cap, 12.0), r[-1][1] + float(pad[-1]))
+        en = max(en, st + 2.5)
+    else:
+        st = max(0.0, float(ap)); en = st + min(cap, 6.0)
+    seg = [(a - st, b - st, w) for a, b, w in ws if st <= a < en]
+    log("M:fb")
+    return {"st": st, "en": en, "ws": seg, "caption": [w[2].raw for w in seg], "heard": " ".join(w[2] for w in seg)[:300],
+            "verified": False, "unverified": True, "method": "clean_fallback_pm20", "matched": ""}
 
 def speech_spans(caps, dur, gap=0.5, pad=0.15):
     """merged spoken-word spans (for ducking music only while someone talks)"""
@@ -284,9 +325,21 @@ def speech_spans(caps, dur, gap=0.5, pad=0.15):
 
 def speech_only(caps, ws, tol=0.3):
     """drop caption words that fall where nobody is actually speaking (no heard word nearby)"""
-    if not ws: return caps
+    if not ws or not caps: return caps
     heard = [(a, b) for a, b, _ in ws]
-    return [c for c in caps if any(c[0] < b + tol and c[1] > a - tol for a, b in heard)]
+    ok = [any(c[0] < b + 1.2 and c[1] > a - 1.2 for a, b in heard) for c in caps]
+    if not any(ok): return caps
+    i0 = ok.index(True); i1 = len(ok) - 1 - ok[::-1].index(True)
+    return caps[i0:i1 + 1]        # only leading/trailing leftovers outside speech go; interior words always stay
+
+def mono(caps, dur):
+    """chronological, strictly increasing word starts (snap/resync can reorder) so no word ever gets a 0-length slot"""
+    out, prev = [], -1.0
+    for a, b, w in caps:
+        a = max(a, prev + 0.06); b = max(b, a + 0.12)
+        if a >= dur - 0.02: a = max(prev + 0.02, dur - 0.1)
+        out.append((a, min(max(b, a + 0.08), dur), w)); prev = a
+    return out
 
 def align(caption, ws, dur):
     """subtitle words get whisper times (forced-alignment style), gaps interpolated."""
@@ -616,22 +669,30 @@ def build(srcs, song, plan, cat_entry, out_path):
         q = {"order": s["order"], "expected": (s["dialogue_start_text"] + " ... " + (s.get("dialogue_end_text") or ""))[:200],
              "tried": m.get("tried")}
         if not (m["verified"] or m.get("unverified")):
-            q.update({"status": "FAILED", "closest_start": m.get("closest_start"), "closest_end": m.get("closest_end")})
-            QA["blocks"].append(q); log("M:x"); continue
+            if ap is None:
+                q.update({"status": "FAILED", "why": "no_match_no_time", "closest_start": m.get("closest_start")})
+                QA["blocks"].append(q); log("M:x:noap"); continue
+            m = relaxed_or_fallback(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
         if m.get("unverified"):     # wrong scene guard: the clip must really say (most of) the plan's line
             heard = m.get("heard") or " ".join(str(w[2]) for w in words_of(vocals(srcs[k], m["st"], m["en"] - m["st"])))
             want = [norm(w) for w in (s["dialogue_start_text"] + " " + (s.get("dialogue_end_text") or "")).split()]
             got = [norm(w) for w in heard.split()]
             sim = difflib.SequenceMatcher(None, want, got, autojunk=False).find_longest_match(0, len(want), 0, len(got)).size / max(1, min(len(want), 6))
-            if sim < 0.5:
-                q.update({"status": "FAILED", "why": "wrong_scene", "heard": heard[:200], "sim": round(sim, 2)})
-                QA["blocks"].append(q); log("M:wrong"); continue
+            if sim < 0.5 and m.get("method") not in ("relaxed_transcript", "clean_fallback_pm20"):
+                q.update({"why_first": "wrong_scene", "sim": round(sim, 2)}); log("M:wrong:retry")
+                if ap is not None:
+                    m = relaxed_or_fallback(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
+                else:
+                    q.update({"status": "FAILED", "why": "wrong_scene_no_time"}); QA["blocks"].append(q); continue
         q.update({"status": "unverified" if m.get("unverified") else "verified", "method": m.get("method"), "matched": m["matched"],
                   "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
         if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
         QA["blocks"].append(q)
         clips.append((k, s, m, q))
     log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
+    n_req = len(plan["scenes"]); QA["preflight"] = {"requested": n_req, "resolved": len(clips),
+        "methods": [c[2].get("method") for c in clips]}
+    log(f"PF:{len(clips)}/{n_req}")          # pre-flight: every requested dialogue block resolved (coded, no titles)
     clips = [(k, s, m) for k, s, m, _q in clips]
     qb = {b["order"]: b for b in QA["blocks"]}
     log(f"M:{len(clips)}")
@@ -714,6 +775,19 @@ def build(srcs, song, plan, cat_entry, out_path):
             try: _lens[src] = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", src], text=True, timeout=20).strip())
             except Exception: _lens[src] = 3600.0
         return _lens[src]
+    ckind = str(plan.get("kind") or plan.get("content_type") or "movie")
+    def _safe(k):
+        """allowed montage range: movies never in the last min(300 s, 8%); episodes/anime skip OP head + ED tail (last 12%)"""
+        try: dur_k = float(infos[k][0].get("format", {}).get("duration") or 0) or _src_len(srcs[k])
+        except Exception: dur_k = _src_len(srcs[k])
+        if ckind == "movie" and dur_k > 1800: return 60.0, min(dur_k - 300.0, dur_k * 0.92)
+        if dur_k > 900: return min(150.0, dur_k * 0.1), dur_k * 0.88
+        return 0.0, dur_k * 0.88
+    def _clamp(k, t, d):
+        lo, hi = _safe(k)
+        if lo <= t <= hi - d: return t
+        span = max(1.0, hi - lo - d)
+        return lo + ((t - lo) % span)
     def _free(k, t, d):
         return all(not (kk == k and t < b and t + d > a) for kk, a, b in used_iv)
     moments = []
@@ -737,13 +811,17 @@ def build(srcs, song, plan, cat_entry, out_path):
                 caps = [(a, b, w) for a, b, w in m["cues"] if a < d - 0.05]; tsrc = "subtitle_cues"
             if m.get("unverified"):
                 heard_ws = ws_clip or words_of(vocals(srcs[k], m["st"], d))
+                try:      # second pass without VAD: soft/fast words that VAD clipped come back
+                    nv = words_of(vocals(srcs[k], m["st"], d), vad=False)
+                    if len(nv) > len(heard_ws): heard_ws = nv
+                except Exception as e: note(stage="novad", err=type(e).__name__)
                 if heard_ws: caps = [(a, b, getattr(w, "raw", str(w))) for a, b, w in heard_ws if a < d - 0.05]; tsrc = "heard_vocals"
             caps = speech_only(caps, ws_clip or words_of(vocals(srcs[k], m["st"], d)))
             if tsrc != "subtitle_cues":
                 try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
                 except Exception as e: note(stage="snap", err=type(e).__name__)
             caps = resync(srcs[k], m["st"], d, caps)
-            d_real = real_dur(p, d); caps = [(a, min(b, d_real), w) for a, b, w in caps if a < d_real - 0.05]
+            d_real = real_dur(p, d); caps = mono(caps, d_real)
             qb[s["order"]]["caption_timing"] = tsrc
             med, nm = sync_check(srcs[k], m["st"], d, caps)
             QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc})
@@ -762,14 +840,20 @@ def build(srcs, song, plan, cat_entry, out_path):
                     if nf < 2: return None
                     arr = np.frombuffer(raw[:nf * 160 * 90], np.uint8).reshape(nf, 90, 160).astype(np.float32)
                     if float(arr.mean()) < 22.0: return None
+                    mid = arr[len(arr) // 2]
+                    blk = float((mid < 25).mean()); bright = (mid > 190).mean(axis=1)
+                    if float(mid.mean()) < 18.0 or float(mid.std()) < 6.0: return None          # black / flat
+                    if blk > 0.75 and 0 < int((bright > 0.02).sum()) < 40: return None         # white text rows on black = credits
                     df = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
                     cut = [i for i, v in enumerate(df) if v > max(28.0, 3.5 * float(np.median(df)))]
                     calm = [v for i, v in enumerate(df) if i not in cut]
                     return (float(np.mean(calm)) if calm else 0.0, [(i + 1) / n_ for i in cut])
                 try:
                     best_t, best_sc = max(0.0, t_hint), -1.0
+                    lo_, hi_ = _safe_cur
                     for off in (0.0, 4.0, -4.0, 9.0, -9.0, 15.0, -15.0, 20.0, -20.0):
-                        tc = max(1.0, t_hint + off)
+                        tc = max(1.0, lo_, t_hint + off)
+                        if tc + d_clip > hi_: continue
                         pr = probe_(tc)
                         if pr is None: continue
                         sc_, cuts_ = pr
@@ -780,7 +864,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                         sc_ = sc_ * (0.3 if cuts_ else 1.0)
                         if sc_ > best_sc: best_sc, best_t = sc_, tc
                         if best_sc > 9.0 and not cuts_ and abs(off) <= 4.0: break
-                    return best_t
+                    return best_t if best_sc >= 0 else None      # every probe was black/credits -> caller picks elsewhere
                 except Exception:
                     return max(0.0, t_hint)
             if mon_t0 is None: mon_t0 = tpos
@@ -788,15 +872,19 @@ def build(srcs, song, plan, cat_entry, out_path):
                 d = grid[j + 1] - grid[j]
                 if d < 0.2: continue
                 k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
-                t = _best_action_ts(srcs[k], t, d)
+                _safe_cur = _safe(k)
+                tcl_ = _clamp(k, t, d); t = _best_action_ts(srcs[k], tcl_, d)
+                if t is None: t = tcl_ + 9999.0       # forces a fresh pick below
                 tries = 0
-                while not _free(k, t, d) and tries < 40:
-                    t += 3.1 + (tries % 3); tries += 1
-                if not _free(k, t, d):      # moments used up -> fresh action footage elsewhere in the same source
-                    dur_k = _src_len(srcs[k]); q = 0
-                    while q < 60 and not _free(k, t, d):
-                        t = _best_action_ts(srcs[k], (60.0 + q * 37.3) % max(90.0, dur_k - 60.0), d); q += 1
+                while (not _free(k, t, d) or not (_safe_cur[0] <= t <= _safe_cur[1] - d)) and tries < 40:
+                    t = _clamp(k, t + 3.1 + (tries % 3), d); tries += 1
+                if not _free(k, t, d) or t > _safe_cur[1] - d:      # fresh action footage elsewhere, still inside the safe range
+                    lo_, hi_ = _safe_cur; q = 0; tt = None
+                    while q < 60 and (tt is None or not _free(k, tt, d)):
+                        tt = _best_action_ts(srcs[k], lo_ + (q * 37.3) % max(1.0, hi_ - lo_ - d), d); q += 1
+                    t = tt if tt is not None else _clamp(k, t, d)
                     log("MN:fresh")
+                QA.setdefault("montage_src_t", []).append(round(t, 1))
                 used_iv.append((k, t, t + d))
                 p = os.path.join(WORK, f"m{j}.mp4")
                 info = box_segment(srcs[k], t, d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"m{j}", ramp=False)
@@ -961,7 +1049,7 @@ def build(srcs, song, plan, cat_entry, out_path):
           f"[1:a]alimiter=limit=0.95[aout]")
     run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav, *hook_in,
          "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-shortest", "-t", f"{total:.3f}",
-         "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
+         "-c:v", "libx264", "-preset", "faster", "-threads", "0", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
          "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
     log("X:ok"); os.remove(tl); os.remove(wav)
     qa_frames(out_path, total, L)

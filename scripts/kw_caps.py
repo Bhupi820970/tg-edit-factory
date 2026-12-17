@@ -89,13 +89,16 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840):
     fs = max(64, min(118, int(round(bw * 0.05)), int((p1 - p0) * 0.14)))
     th = fs * 1.45
     hl = {_key(k): v for k, v in (highlight or {}).items()}
-    ws = [(w["word"], float(w["t0"]), float(w["t1"])) for w in words if str(w.get("word", "")).strip()]
+    ws, prev = [], -1.0
+    for w in words:
+        if not str(w.get("word", "")).strip(): continue
+        a = max(float(w["t0"]), prev + 0.06); ws.append((w["word"], a, max(float(w["t1"]), a + 0.12))); prev = a
     ch = chunks_of(ws, fs, bw - 2 * 60)
     ev, rows, pi = [], [], [0]
     for n, c in enumerate(ch):
         a0 = c[0][1]; e = c[-1][2] + 0.15
         if n + 1 < len(ch): e = min(e, ch[n + 1][0][1] - 0.02)
-        if e <= a0 + 0.1: e = a0 + 0.1
+        e = max(e, a0 + 0.1, c[-1][1] + 0.12)       # last word of a chunk always gets a visible slot
         txt = " ".join(w[0] for w in c); tw = text_w(txt, fs)
         faces = []
         for q in (0.0, 0.5, 1.0): faces += faces_at(a0 + (e - a0) * q) or []
