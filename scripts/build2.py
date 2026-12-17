@@ -14,11 +14,12 @@ CACHE_IN, CACHE_OUT = {}, {}     # Edit_Data_Vault: {src_key: {"subs", "blocks",
 def _co(k): return CACHE_OUT.setdefault(k, {"subs": [], "blocks": {}, "shots": []})
 
 # ---------------- colour grade ----------------
-# BiBi Dec 17: Money Talks v4 grade felt pale -> punchy cinematic is the default: deeper blacks, stronger contrast,
-# teal shadows / warm highlights, vibrance (skin-safe) and a soft highlight roll-off so faces/skies never clip.
+# BiBi Dec 17: default movie grade = Grade 3 "Cool Steel Cinema" (key "punchy_cinematic" kept for old plans).
 GRADES = {
-    "punchy_cinematic": ",eq=contrast=1.13:saturation=1.16:gamma=0.97,curves=master='0/0 0.07/0.035 0.5/0.5 0.93/0.955 1/0.985',"
-                        "colorbalance=rs=-0.06:gs=-0.01:bs=0.07:rm=0.015:bm=-0.015:rh=0.07:gh=0.015:bh=-0.07,vibrance=intensity=0.16",
+    # BiBi Dec 17 (Gladiator fix): old punchy preset crushed blacks (1.6% -> 20.9% dark px) and pushed highlights
+    # yellow/orange -> replaced by the user-picked Grade 3 "Cool Steel Cinema" (clean, slightly cool, no crushed blacks)
+    "punchy_cinematic": ",eq=contrast=1.07:saturation=1.03:gamma=1.02,colorbalance=rs=-0.03:bs=0.04:rm=-0.015:bm=0.02:rh=0.0:bh=0.01",
+    "cool_steel_cinema": ",eq=contrast=1.07:saturation=1.03:gamma=1.02,colorbalance=rs=-0.03:bs=0.04:rm=-0.015:bm=0.02:rh=0.0:bh=0.01",
     "dark_teal_gold":   ",eq=contrast=1.15:saturation=1.10:gamma=0.95,curves=master='0/0 0.08/0.04 0.5/0.49 0.93/0.95 1/0.98',"
                         "colorbalance=rs=-0.08:bs=0.09:rh=0.09:gh=0.03:bh=-0.09,vibrance=intensity=0.12",
     "icy_blue_dark":    ",eq=contrast=1.12:saturation=1.0:gamma=0.95,colorbalance=rs=-0.05:bs=0.09:rm=-0.03:bm=0.05,vibrance=intensity=0.10",
@@ -36,7 +37,9 @@ GRADES = {
     "none": "",
 }
 def grade_of(name):
-    return GRADES.get(str(name or "punchy_cinematic"), GRADES["punchy_cinematic"])
+    n = str(name or "punchy_cinematic")
+    if n == "dark_teal_gold": n = "cool_steel_cinema"     # old crushed/yellow look retired for movie edits
+    return GRADES.get(n, GRADES["punchy_cinematic"])
 
 # ---------------- layout ----------------
 def layout_for(mode, aspect=16 / 9, bar=0):
@@ -269,8 +272,14 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
         S_best = sorted(S, key=lambda x: (-x[0], abs(L[x[1]][0] - ap) if ap is not None else 0))[0]
         if S_best[0] >= 62:
             a1, b2 = S_best[1], S_best[2]
-            lim = min(cap, 10.0)
-            while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim: b2 += 1
+            # BiBi Dec 17 (Gladiator fix): a long speech must not be cut to ~10 s -> run to the best end-line match after
+            # the start (whole track), else keep the continuous speech run (gaps < 2.5 s) up to min(cap, 25 s)
+            ends = [e for e in (E or []) if e[1] >= a1 and e[0] >= 72 and L[e[2]][1] - L[a1][0] <= cap + 4] if end_txt else []
+            if ends:
+                b2 = max(b2, max(ends, key=lambda e: (e[0], -e[1]))[2])
+            else:
+                lim = min(cap, 25.0)
+                while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim and L[b2 + 1][0] - L[b2][1] < 2.5: b2 += 1
             st = max(0.0, L[a1][0] - float(pad[0])); en = min(st + cap, L[b2][1] + float(pad[-1]))
             return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st),
                     "verified": False, "unverified": True, "method": "subtitle_start_only",
@@ -706,6 +715,16 @@ def build(srcs, song, plan, cat_entry, out_path):
                     m = relaxed_or_fallback(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
                 else:
                     q.update({"status": "FAILED", "why": "wrong_scene_no_time"}); QA["blocks"].append(q); continue
+        if m.get("method") in ("relaxed_transcript", "clean_fallback_pm20"):
+            # BiBi Dec 17 (Gladiator fix): never ship a tiny unrelated snippet in place of the plan's speech
+            want = [norm(w) for w in (s["dialogue_start_text"] + " " + (s.get("dialogue_end_text") or "")).split() if norm(w)]
+            got = [norm(w) for w in (m.get("heard") or "").split() if norm(w)]
+            sim2 = difflib.SequenceMatcher(None, want, got, autojunk=False).find_longest_match(0, len(want), 0, len(got)).size / max(1, min(len(want), 6))
+            dur_ = float(m.get("en", 0) or 0) - float(m.get("st", 0) or 0)
+            if m.get("method") == "clean_fallback_pm20" and sim2 < 0.5 or (sim2 < 0.34 and dur_ < 5.0):
+                q.update({"status": "FAILED", "why": "tiny_unrelated_fallback", "sim": round(sim2, 2), "dur": round(dur_, 2),
+                          "closest_start": closest_lines(Ls, s["dialogue_start_text"], None) if Ls else None})
+                QA["blocks"].append(q); log("M:x:tinyfb"); continue
         q.update({"status": "unverified" if m.get("unverified") else "verified", "method": m.get("method"), "matched": m["matched"],
                   "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
         if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
@@ -813,8 +832,9 @@ def build(srcs, song, plan, cat_entry, out_path):
         if lo <= t <= hi - d: return t
         span = max(1.0, hi - lo - d)
         return lo + ((t - lo) % span)
-    def _free(k, t, d):
-        return all(not (kk == k and t < b and t + d > a) for kk, a, b in used_iv)
+    MIN_GAP = 8.0   # BiBi Dec 17 (Gladiator fix): montage shots must be >= 8 s apart from every used clip -> no repeats
+    def _free(k, t, d, gap=MIN_GAP):
+        return all(not (kk == k and t < b + gap and t + d > a - gap) for kk, a, b in used_iv)
     moments = []
     for mm in (fb.get("moments") or []):
         if mm.get("dialogue"): continue
@@ -920,8 +940,11 @@ def build(srcs, song, plan, cat_entry, out_path):
             for j in range(len(grid) - 1):
                 d = grid[j + 1] - grid[j]
                 if d < 0.2: continue
-                k, t = moments[j % len(moments)]; t += (j // len(moments)) * 2.5
+                k, t = moments[j % len(moments)]
                 _safe_cur = _safe(k)
+                if j >= len(moments):   # moments used up: spread fresh unique picks over the whole safe range (no +2.5 s loop)
+                    lo_g, hi_g = _safe_cur
+                    t = lo_g + ((j * 0.6180339887 + 0.137 * (j // len(moments))) % 1.0) * max(1.0, hi_g - lo_g - d)
                 tcl_ = _clamp(k, t, d); t = _best_action_ts(srcs[k], tcl_, d)
                 if t is None: t = tcl_ + 9999.0       # forces a fresh pick below
                 tries = 0
@@ -930,7 +953,11 @@ def build(srcs, song, plan, cat_entry, out_path):
                 if not _free(k, t, d) or t > _safe_cur[1] - d:      # fresh action footage elsewhere, still inside the safe range
                     lo_, hi_ = _safe_cur; q = 0; tt = None
                     while q < 60 and (tt is None or not _free(k, tt, d)):
-                        tt = _best_action_ts(srcs[k], lo_ + (q * 37.3) % max(1.0, hi_ - lo_ - d), d); q += 1
+                        tt = _best_action_ts(srcs[k], lo_ + ((q + j) * 0.6180339887 % 1.0) * max(1.0, hi_ - lo_ - d), d); q += 1
+                    if tt is None or not _free(k, tt, d):      # last resort: plain unique spot, never a repeat
+                        for q2 in range(200):
+                            tt = lo_ + ((q2 * 0.381966 + j * 0.7548) % 1.0) * max(1.0, hi_ - lo_ - d)
+                            if _free(k, tt, d): break
                     t = tt if tt is not None else _clamp(k, t, d)
                     log("MN:fresh")
                 QA.setdefault("montage_src_t", []).append(round(t, 1))

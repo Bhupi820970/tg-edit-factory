@@ -67,14 +67,17 @@ def colours(chunk, hl, pi):
 
 def place(faces, bx, p0, p1, bw, tw, th, M=60):
     """bottom of the picture first, then top, then sides; whole text inside the picture; least face overlap."""
-    lo, hi = p1 - 40 - th / 2, p0 + 40 + th / 2
+    # BiBi Dec 17 fix: th is the FULL drawn height (glyph asc+desc, 112% pop, glow border, blur, shadow) -> keep a
+    # generous safe pad so no letter can ever touch/cross the bottom (or top) border of the picture
+    sp = max(36, int(round(bw * 0.022)))
+    lo, hi = p1 - sp - th / 2, p0 + sp + th / 2
     cx = bx + bw / 2
     cands = [(cx, lo), (cx, hi), (bx + bw * 0.27, lo), (bx + bw * 0.73, lo), (bx + bw * 0.27, hi), (bx + bw * 0.73, hi),
              (cx, p0 + (p1 - p0) * 0.62)]
     best, bo = None, 1e18
     for x, y in cands:
         x = min(max(x, bx + M + tw / 2), bx + bw - M - tw / 2)
-        y = min(max(y, p0 + th / 2 + 8), p1 - th / 2 - 8)
+        y = min(max(y, p0 + th / 2 + sp), p1 - th / 2 - sp)
         a = (x - tw / 2, y - th / 2, x + tw / 2, y + th / 2)
         ov = sum(max(0, min(a[2], f[0] + f[2]) - max(a[0], f[0])) * max(0, min(a[3], f[1] + f[3]) - max(a[1], f[1])) for f in faces)
         if ov <= 0: return x, y, 0
@@ -87,7 +90,8 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840):
     bx, by, bw, bh = box
     p0, p1 = by + pic_rows[0], by + pic_rows[1]
     fs = max(64, min(118, int(round(bw * 0.05)), int((p1 - p0) * 0.14)))
-    th = fs * 1.45
+    # real rendered extent: line box ~1.25*fs (ascenders+descenders) scaled by the 112% pop, + 2*(bord11+blur16) glow + shad5
+    th = fs * 1.25 * 1.12 + 2 * (11 + 16) + 5
     hl = {_key(k): v for k, v in (highlight or {}).items()}
     ws, prev = [], -1.0
     for w in words:

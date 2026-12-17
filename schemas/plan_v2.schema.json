@@ -129,6 +129,7 @@
     "lut_preset": {
      "enum": [
       "punchy_cinematic",
+      "cool_steel_cinema",
       "anime_vibrant_sharp",
       "dark_teal_gold",
       "icy_blue_dark",
