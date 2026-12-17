@@ -57,6 +57,16 @@ def main():
         tpl = json.load(open(tp)); name = tpl["name"]
         if only and only != name: continue
         ref = f"{REF}/{tpl['ref']}.mp4"; info = srcs[tpl["ref"]]; log(f"T:{name}")
+        if os.environ.get("DUMP") == "1":   # analysis copy for exact shot seconds (small, encrypted, never public plain)
+            p = fetch(info, state)
+            if not p: log("DUMP:none"); continue
+            lo = f"{W}/dump.mkv"
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", p, "-map", "0:v:0", "-map", "0:a?", "-vf", "scale=-2:360",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-fps_mode", "passthrough",
+                            "-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-map_metadata", "-1", lo], check=True)
+            os.remove(p)
+            subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-in", lo, "-out", f"{W}/out/dump.bin", "-pass", "env:TPL_DUMP_KEY"], check=True)
+            os.remove(lo); log("DUMP:ok"); continue
         shots = [s for s in tpl["shots"] if s["t0"] < tpl["outro"]["t0"] - 0.01]
         smap = [None] * len(shots); keep = []
         plan_srcs = {"main": info}; plan_srcs.update(tpl.get("sources") or {})

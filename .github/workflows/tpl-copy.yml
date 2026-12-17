@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       only: { description: "template name", required: false, default: "aura_farmer" }
+      dump: { description: "1 = only make the encrypted analysis copy", required: false, default: "0" }
 permissions:
   contents: write
 concurrency: { group: telegram, cancel-in-progress: false }
@@ -41,12 +42,18 @@ jobs:
           PRIMARY_FILTER_BOT: ${{ secrets.PRIMARY_FILTER_BOT }}
           FILTER_BOT: ${{ secrets.FILTER_BOT }}
           ONLY: ${{ inputs.only }}
+          DUMP: ${{ inputs.dump }}
+          TPL_DUMP_KEY: ${{ secrets.TPL_DUMP_KEY }}
           KEEP_CLIPS: "0"
           POST_4K: "0"
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "::add-mask::$PRIMARY_FILTER_BOT"; echo "::add-mask::$FILTER_BOT"
           python -u scripts/tpl_demo.py
+      - name: Analysis copy
+        if: inputs.dump == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: dump, path: tpl/tplwork/out/dump.bin, retention-days: 1, compression-level: 0 }
       - name: Save state
         if: always()
         run: |
