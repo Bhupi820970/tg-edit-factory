@@ -40,6 +40,10 @@ jobs:
           TG_SESSION: ${{ secrets.TG_SESSION }}
           DATA_KEY: ${{ secrets.DATA_KEY }}
           OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          OPENSUBTITLES_API_KEY_1: ${{ secrets.OPENSUBTITLES_API_KEY_1 }}
+          OPENSUBTITLES_API_KEY_2: ${{ secrets.OPENSUBTITLES_API_KEY_2 }}
+          OPENSUBTITLES_API_KEY_3: ${{ secrets.OPENSUBTITLES_API_KEY_3 }}
+          OPENSUBTITLES_API_KEY_4: ${{ secrets.OPENSUBTITLES_API_KEY_4 }}
           RENDER_BLOB: ${{ github.event.client_payload.blob || inputs.blob }}
         run: python -u scripts/render.py
       - name: Save history + wipe
