@@ -53,8 +53,10 @@ def normalize_v2(p):
                                 "dialogue": c["dialogue_start"]})
             for sl in b.get("shot_list") or []:
                 moments.append({"episode": ep(sl.get("source_id")), "timestamp_or_dialogue": sl["approx_time"], "hold_sec": sl.get("hold_sec"),
-                                "slow_mo": sl.get("slow_mo"), "zoom": sl.get("zoom") or "none", "transition": sl.get("transition") or "cut",
-                                "fx": sl.get("fx") or "none"})
+                                "slow_mo": sl.get("slow_mo"),
+                                # BiBi Dec 18: never zoom / flash / strobe / glitch in his edits -> clean cut or crossfade only
+                                "zoom": "none", "transition": "crossfade" if sl.get("transition") == "crossfade" else "cut",
+                                "fx": "none"})
             ap = b.get("approx_time")
             if ap and not b.get("shot_list"):   # pull montage shots around this time (±window)
                 hh, mm, ss = (int(x) for x in ap.split(":")); base = hh * 3600 + mm * 60 + ss

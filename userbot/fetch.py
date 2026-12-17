@@ -7,7 +7,14 @@ from telethon.errors import ChatForwardsRestrictedError
 from telethon.helpers import add_surrogate, del_surrogate
 
 PRIMARY_BOT = os.environ.get("PRIMARY_FILTER_BOT", "")  # primary bot username (secret)
-BOT = os.environ.get("FILTER_BOT", "")                  # fallback bot username (secret)
+BOT = os.environ.get("FILTER_BOT", "")                  # old bot username (secret, not used when PRIMARY is set)
+# BiBi Dec 18: 2nd + 3rd fallback bots, comma list in a secret (never in the repo / logs).
+# An entry is a username, or "name:<chat title words>" resolved from the account's own dialogs at run time.
+FALLBACK_BOTS = os.environ.get("FALLBACK_FILTER_BOTS", "")
+
+def any_lang(plan):
+    """music_only edits (no dialogue) accept any audio language; dialogue edits need English audio."""
+    return (plan.get("mode") or "") == "music_only"
 MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
 MAX_PREF, MAX = 3 * 1024 ** 3, 8 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)
@@ -184,22 +191,24 @@ async def from_vault(c, vault, plan, ep, state):
         state["vault_ver"] = 3
     idx = state.setdefault("vault_index", {})
     eng_ids = set(state.get("vault_eng_ids") or [])
-    if key in idx and idx[key] in eng_ids and idx[key] not in set(state.get("vault_noeng") or []):
+    al = any_lang(plan)
+    if key in idx and (al or idx[key] in eng_ids) and idx[key] not in set(state.get("vault_noeng") or []):
         return idx[key], key
     # whole vault (not just the newest 300). A file already in the vault is ALWAYS used before asking the bot:
     # English-tagged/verified first, then any untagged non-Hindi file (original-language releases carry no "English" tag).
     # Only files proven to have no English audio and no English subtitles (vault_noeng) are skipped.
-    bad = set(state.get("vault_noeng") or []); second = None
+    bad = set() if al else set(state.get("vault_noeng") or []); second = None
+    anyl = set(state.get("vault_anylang_ids") or [])   # fetched for music_only, language never checked
     async for m in c.iter_messages(vault, limit=None):
         i = vinfo(m)
         if not i or m.id in bad: continue
         lbl = i["name"] + " " + i["caption"]
-        if _is_hindi_only(lbl): continue
+        if not al and (_is_hindi_only(lbl) or (m.id in anyl and m.id not in eng_ids)): continue
         # never a trailer/teaser/short clip as the source (it carries logos and wrong shots): name check + real length check
         if BAD.search(lbl) or (i["size"] or 0) < (MIN_EP if ep is not None else MIN_MOVIE): continue
         if i["dur"] and i["dur"] < (1200 if ep is not None else 3600): continue
         if not matches(plan, lbl, ep, loose=True): continue
-        if m.id in eng_ids or ENG_TAG.search(lbl):
+        if al or m.id in eng_ids or ENG_TAG.search(lbl):
             idx[key] = m.id; return m.id, key
         if second is None: second = m.id
     if second is not None:
@@ -217,7 +226,7 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
         await asyncio.sleep(4)
         async for m in c.iter_messages(bot, min_id=base, limit=15):
             if m.out: continue
-            if _result_links(m):
+            if _result_links(m) or vinfo(m):     # button/link list OR a bot that sends the file straight away
                 reply = m; break
             if _is_not_found(m):
                 not_found_at = not_found_at or time.time()
@@ -237,10 +246,13 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     cands, fallback = [], []
     rej = []   # coded reasons only (no titles) so a 0-result reply can be diagnosed
     links = _result_links(reply)
+    if not links and vinfo(reply):             # direct-file bot: the reply itself is the candidate
+        vi0 = vinfo(reply); links = [((vi0["name"] or "") + " " + (vi0["caption"] or ""), ("direct", reply))]
+    al = any_lang(plan)
     for line, action in links:
         qt = (re.search(r"2160p|4k|uhd|1080p|720p|480p", line, re.I) or [""])[0].lower()
         if BAD.search(line): rej.append(("bad", qt, BAD.search(line).group(0).lower())); continue
-        if _is_hindi_only(line): rej.append(("hin", qt)); continue
+        if not al and _is_hindi_only(line): rej.append(("hin", qt)); continue
         if not matches(plan, line, ep, loose): rej.append(("nomatch", qt)); continue
         k, sz = rank(line, plan.get("year"))
         if sz and not (min_sz <= sz <= MAX): rej.append(("size", qt, round(sz / 1024 ** 3, 1))); continue
@@ -279,8 +291,9 @@ async def _lang_check(c, msg):
     def tag(s): return ((s.get("tags") or {}).get("language", "") + " " + (s.get("tags") or {}).get("title", "")).lower()
     auds = [tag(s) for s in ss if s.get("codec_type") == "audio"]
     subs = [tag(s) for s in ss if s.get("codec_type") == "subtitle"]
-    if any(LANG_EN.search(t) for t in auds + subs): return "eng"
-    if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"
+    if any(LANG_EN.search(t) for t in auds): return "eng"
+    if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"     # every audio track tagged non-English (Eng subs alone don't count)
+    if any(LANG_NON_EN.search(t) for t in auds) and not any(not t.strip() for t in auds): return "no"
     nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or "")).replace(".", " ").replace("_", " ")
     if re.search(r"\b(hindi|hin|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|urdu)\b", nm, re.I) and not re.search(r"\b(eng|english|multi|dual)\b", nm, re.I):
         return "no"                              # Hindi/other-language-only release: blocked for good
@@ -289,14 +302,18 @@ async def _lang_check(c, msg):
 async def from_bot(c, vault, plan, ep, state):
     # Strictly use Kakashi (PRIMARY_BOT) when configured; never fall back to old Hindi bot
     src_bots = PRIMARY_BOT if PRIMARY_BOT.strip() else BOT
-    bots = [b.strip() for b in src_bots.split(",") if b.strip()]
+    bots = []
+    for b in (src_bots + "," + FALLBACK_BOTS).split(","):     # 1st primary, then 2nd, then 3rd
+        b = b.strip()
+        if b and b not in bots: bots.append(b)
     # cooldown ledger: a title the bot could not give us is NOT asked again for 3 days (stops repeat requests)
     akey = norm(plan["title"]) + "|" + str(plan.get("year") or "") + "|" + (ep_tag(plan, ep) if ep is not None else "")
     asked = state.setdefault("asked", {}); today = datetime.date.today()
     last = asked.get(akey)
     if last and (today - datetime.date.fromisoformat(last)).days < 3 and not os.environ.get("ONLY_TITLE") and not os.environ.get("PLAN_RUN"):   # manual + plan runs skip cooldown (a plan run never stops on it)
         log("B:cool"); return None
-    for bname in bots:
+    for bi, bname in enumerate(bots):
+        if bi: log(f"B:next{bi + 1}")
         res = await _from_one_bot(c, vault, plan, ep, state, bname)
         if res: asked.pop(akey, None); return res
         if state.get("_hit_cap"): return None
@@ -304,12 +321,30 @@ async def from_bot(c, vault, plan, ep, state):
     if len(asked) > 2000: state["asked"] = dict(sorted(asked.items(), key=lambda kv: kv[1])[-2000:])
     return None
 
+async def _resolve_bot(c, bname, state):
+    if not bname.lower().startswith("name:"):
+        return await c.get_entity(bname.lstrip("@"))
+    want = norm(bname[5:]).split()
+    cache = state.setdefault("bot_ids", {})
+    if cache.get(bname):
+        try: return await c.get_entity(cache[bname])
+        except Exception: cache.pop(bname, None)
+    async for d in c.iter_dialogs(limit=400):
+        e = d.entity
+        if not getattr(e, "bot", False): continue
+        hay = norm((d.name or "") + " " + (getattr(e, "username", "") or "")).replace(" ", "")
+        if want and all(w in hay for w in want):
+            cache[bname] = e.id; return e
+    return None
+
 async def _from_one_bot(c, vault, plan, ep, state, bname):
     if state["dms"] >= DM_MAX:
         state["_hit_cap"] = True; log("B:cap"); return None
     try:
-        bot = await c.get_entity(bname)
+        bot = await _resolve_bot(c, bname, state)
     except Exception:
+        bot = None
+    if bot is None:
         log("B:nobot"); return None
     cands = None
     for i, q in enumerate(query_variants(plan, ep)):
@@ -326,7 +361,10 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
         last2 = await c.get_messages(bot, limit=1); base2 = max(reply_msg.id, last2[0].id if last2 else 0)
         await asyncio.sleep(random.uniform(5, 12))
         kind, val = action
-        if kind == "url":
+        got = None
+        if kind == "direct":
+            got = val
+        elif kind == "url":
             m_pay = re.search(r"start=([\w-]+)", val)
             if not m_pay: continue
             await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
@@ -342,7 +380,7 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
                         await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
             except Exception:
                 log("B:cbx"); continue
-        end = time.time() + 120; got = None
+        end = time.time() + (0 if got is not None else 120)
         while time.time() < end and got is None:
             await asyncio.sleep(5)
             async for m in c.iter_messages(bot, min_id=base2, limit=10):
@@ -350,6 +388,8 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
         if got is None: log("B:nofile"); continue
         vi = vinfo(got)
         if _is_1080_ok(vi):
+            if any_lang(plan):                   # music_only: any audio language is fine
+                msg = got; break
             lc = await _lang_check(c, got); log(f"B:lang:{lc}")
             if lc == "no":                       # no English audio and no English subtitles: try the next file, never store it
                 note(stage="fetch", rejected_noeng=vi.get("name")); continue
@@ -381,9 +421,10 @@ async def main():
             log("V:miss"); mid = await from_bot(c, vault, plan, ep, state)
             if mid:
                 state["vault_index"][key] = mid
-                eng_ids = set(state.get("vault_eng_ids") or [])
-                eng_ids.add(mid)
-                state["vault_eng_ids"] = sorted(eng_ids)[-500:]
+                lk = "vault_anylang_ids" if any_lang(plan) else "vault_eng_ids"   # music_only files are not language-checked
+                ids_ = set(state.get(lk) or [])
+                ids_.add(mid)
+                state[lk] = sorted(ids_)[-500:]
         if not mid:
             hit_cap = bool(state.pop("_hit_cap", False))
             save_enc("data/state.enc", state)

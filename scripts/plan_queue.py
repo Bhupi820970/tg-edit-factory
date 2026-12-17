@@ -157,32 +157,54 @@ def step(script, extra_env, n):
     """Run a repo script as a child process (fixed path, no shell); echo its coded output; report whether auth failed."""
     env = {**os.environ, **extra_env}
     p = subprocess.Popen([sys.executable, "-u", os.path.join(ROOT, script)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    auth = False; cap = False
+    auth = False; cap = False; global LAST_E
     for line in p.stdout:
         print(line, end="", flush=True)
         ls = line.strip()
         if ls == "E:auth": auth = True
         elif ls == "E:cap": cap = True
+        if ls.startswith("E:"): LAST_E = ls[2:]
     rc = p.wait()
     for src in ("report_fetch.enc", "report_render.enc", "final.enc", "contact.enc"):
         if os.path.exists(os.path.join(ROOT, src)):
             os.replace(os.path.join(ROOT, src), os.path.join(ROOT, src.replace(".enc", f"_{n}.enc")))
     return rc, auth, cap
 
+LAST_E = ""
+# BiBi Dec 18: a failed job is skipped, he gets a short Hinglish note in Saved Messages, and the batch goes on.
+WHY_MSG = {"nomedia": "teeno bots pe file nahi mili (ya English audio wali file nahi mili)",
+           "nomedia_any": "teeno bots pe file nahi mili",
+           "fetch": "file laate waqt error aaya", "dlg": "dialogue match nahi hua, isliye galat scene upload nahi kiya",
+           "lowres": "file ki quality kam thi", "song": "song Music_Vault mein nahi mila",
+           "render": "edit banate waqt error aaya", "auth": "Telegram login issue", "cap": "aaj ki bot search limit khatam"}
+
+def tell_fail(plan, why):
+    """Private note to the owner's own Saved Messages (never in public logs)."""
+    if why == "nomedia" and (plan.get("mode") == "music_only"): why = "nomedia_any"
+    t = plan.get("title") or "Edit"
+    eps = plan.get("episodes") or []
+    if eps: t += f" S{int(plan.get('season') or 1):02d}E{int(eps[0]):02d}"
+    msg = f"❌ Skip: {t} — {WHY_MSG.get(why, WHY_MSG['render'])}. Agla edit chal raha hai."
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts/notify.py"), msg], cwd=ROOT)
+
 def cleanup():
-    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png"], cwd=ROOT)
+    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png", "fail_code.txt"], cwd=ROOT)
 
 def process(plan, fid, n, state_marks=True):
     """fetch -> render for one validated plan. returns (ok, reason, auth_failed, cap_hit)."""
     cleanup()
     json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
+    global LAST_E
+    LAST_E = ""
     rc, auth, cap = step("userbot/fetch.py", {"INLINE_RENDER": "1"}, n)
     if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
-        cleanup(); return False, ("auth" if auth else "cap" if cap else "fetch"), auth, cap
+        cleanup(); return False, ("auth" if auth else "cap" if cap else "nomedia" if LAST_E == "nomedia" else "fetch"), auth, cap
     blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
     rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
+    fc = os.path.join(ROOT, "fail_code.txt")
+    code = open(fc).read().strip() if (rc != 0 and os.path.exists(fc)) else ""
     cleanup()
-    return rc == 0, ("auth" if auth else "render"), auth, False
+    return rc == 0, ("auth" if auth else code if code in WHY_MSG else "render"), auth, False
 
 def run():
     from common import load_enc, save_enc, note, write_report, dec_bytes
@@ -200,6 +222,7 @@ def run():
                 note(stage="queue", invalid=str(e)[:300]); summary["invalid"] += 1; log(f"Q:{n}:invalid"); continue
             ok, why, auth, cap = process(plan, None, n)
             log(f"Q:{n}:{'done' if ok else 'fail:' + why}"); summary["done" if ok else "failed"] += 1
+            if not ok: tell_fail(plan, why)
             if auth or cap: halted = True; break
     else:
         retry_failed = os.environ.get("RETRY_FAILED") == "1"
@@ -256,6 +279,7 @@ def run():
                 final = att >= MAX_ATTEMPTS
                 mark(f["id"], status="failed" if final else "retry", reason=why)
                 summary["failed"] += final; log(f"Q:{n}:fail:{why}:a{att}")
+                tell_fail(plan, why)
                 if final: fail_notes.append(f"{f['name']} ({why})")
             push_state()
     if not halted and (summary["failed"] or summary["dup"] or summary["invalid"]):

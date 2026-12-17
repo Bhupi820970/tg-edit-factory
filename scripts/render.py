@@ -603,4 +603,9 @@ if __name__ == "__main__":
         rc = asyncio.run(tg_part(os.environ["RENDER_BLOB"]))
     except Exception as e:
         note(stage="render", error=f"{type(e).__name__}: {str(e)[:400]}"); log("E:render"); rc = 1
+        em = str(e).lower()
+        code = ("dlg" if ("planned dialogue not found" in em or "no block verified" in em) else
+                "lowres" if "low res" in em else "song" if "song not found" in em else "render")
+        try: open("fail_code.txt", "w").write(code)        # local only: plan_queue turns it into a private note
+        except OSError: pass
     write_report("report_render.enc"); sys.exit(rc)
