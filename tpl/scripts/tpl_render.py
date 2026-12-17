@@ -216,7 +216,7 @@ def kw_events(tpl, cat, W, top, VW, VH, audio=None, end=None):
     the chunk leaves right after the voice stops; always inside the picture, never on a face."""
     ev = []; fn = tpl.get("font", "Playfair Display"); fs = int(tpl.get("kw_size", 52)); M = 60
     caps = json.loads(json.dumps(tpl["kw_captions"]))
-    if audio and os.environ.get("KW_ALIGN", "1") != "0":
+    if audio and os.environ.get("KW_ALIGN", "1") != "0" and not tpl.get("kw_locked"):   # locked = word times already exact on this audio
         try: caps = speech_align(audio, caps, end or tpl["duration"])
         except Exception as e: print(f"SA:err {type(e).__name__} {str(e)[:120]}")
     chunks = []
@@ -376,8 +376,9 @@ def main(tpl_p, map_p, audio, out, ref=None):
                          mont and fx.get("whip"), m.get("flip", False), m.get("cy", 0.5))
         gv = gvf if not m.get("ref") else "unsharp=5:5:0.4"
         if LAND and not m.get("ref"): gv += lift_eq(m, d)
-        sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{m['t']:.3f}", "-i", m["src"], "-t", f"{d:.3f}", "-an",
-            "-vf", f"{vf},{gv},fps=30,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", p])
+        nfr = max(1, int(round(s["t1"] * 30)) - int(round(s["t0"] * 30)))   # frame-exact: cuts never drift against the audio
+        sh(["ffmpeg", "-y", "-v", "error", "-ss", f"{m['t']:.3f}", "-i", m["src"], "-t", f"{d + 0.2:.3f}", "-an",
+            "-vf", f"{vf},{gv},fps=30,format=yuv420p", "-frames:v", str(nfr), "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", p])
         parts.append(p)
     lst = os.path.join(tmp, "l.txt"); open(lst, "w").write("".join(f"file '{p}'\n" for p in parts))
     cat = os.path.join(tmp, "cat.mp4"); sh(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", cat])
