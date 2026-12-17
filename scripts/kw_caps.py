@@ -84,10 +84,38 @@ def place(faces, bx, p0, p1, bw, tw, th, M=60):
         if ov < bo: best, bo = (x, y), ov
     return best[0], best[1], bo
 
-def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840):
+# BiBi Dec 18: selectable caption look (plan caption_engine.caption_fx / env CAPTION_FX). "current" = unchanged default.
+FX = ("current", "soft_glow", "clean_shadow", "thin_outline", "minimal_pro", "cinematic_box")
+
+def _layers(fx, body, pos, sc):
+    """ASS layers for one caption state. body = coloured words (\1c + \3c + \alpha per word). sc = canvas scale (1.0 at 2160 px).
+    Per-word tags are injected right after each visible word's \alpha reset so they really apply."""
+    plain = re.sub(r"\\3c&H[0-9A-F]+&?", "", body)          # per-word outline colour removed (ass_c has no trailing &)
+    legacy = re.sub(r"\\3c&H[0-9A-F]+&", "", body)          # "current" kept byte-identical to the old output
+    r = lambda v: max(1, int(round(v * sc)))
+    inj = lambda b, tags: b.replace("\\alpha&H00&", "\\alpha&H00&" + tags)
+    if fx == "soft_glow":       # same look, glow ~35 % of before: thinner, softer, mostly transparent halo
+        return [f"{pos}{{\\bord{r(5)}\\blur{r(8)}\\shad0}}" + inj(body, "\\3a&H9C&"),
+                f"{pos}{{\\bord{r(2)}\\shad{r(4)}\\4c&H000000&\\3c&H101010&}}" + inj(plain, "\\4a&H70&")]
+    if fx == "clean_shadow":    # no glow: crisp text, soft blurred drop shadow
+        sh = re.sub(r"\\1c&H[0-9A-F]+&?", "", plain).replace("\\alpha&H00&", "\\alpha&H50&\\1c&H000000&")
+        o = r(5)
+        pos2 = re.sub(r"\\pos\((\d+),(\d+)\)", lambda m_: f"\\pos({int(m_.group(1)) + o},{int(m_.group(2)) + o})", pos)
+        return [f"{pos2}{{\\bord0\\shad0\\blur{r(8)}}}" + sh, f"{pos}{{\\bord0\\shad0}}{plain}"]
+    if fx == "thin_outline":    # no glow: thin dark outline only
+        return [f"{pos}{{\\bord{r(3)}\\blur{r(1)}\\shad0\\3c&H0A0A0A&}}{plain}"]
+    if fx == "minimal_pro":     # clean white text, very subtle shadow, keyword colour only
+        return [f"{pos}{{\\bord{r(1.5)}\\blur{r(2)}\\shad{r(3)}\\3c&H000000&\\4c&H000000&}}" + inj(plain, "\\3a&H80&\\4a&H90&")]
+    if fx == "cinematic_box":   # semi-transparent dark box behind the line (BorderStyle 3), no glow
+        return [f"{pos}{{\\bord{r(18)}\\shad0\\3c&H000000&}}" + inj(plain, "\\3c&H000000&\\3a&H58&\\4c&H000000&\\4a&H58&")]
+    return [f"{pos}{{\\bord11\\blur16\\shad0}}{body}",
+            f"{pos}{{\\bord3\\shad5\\4c&H000000&\\3c&H101010&}}{legacy}"]
+
+def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, fx="current"):
     """words: [{'t0','t1','word'}] on the final timeline. box=(bx,by,bw,bh) canvas px, pic_rows=(r0,r1) inside the box.
     faces_at(t) -> [(x,y,w,h)] canvas px. highlight: {word: '#RRGGBB'}. Returns QA rows."""
     bx, by, bw, bh = box
+    fx = fx if fx in FX else "current"
     p0, p1 = by + pic_rows[0], by + pic_rows[1]
     fs = max(64, min(118, int(round(bw * 0.05)), int((p1 - p0) * 0.14)))
     # real rendered extent: line box ~1.25*fs (ascenders+descenders) scaled by the 112% pop, + 2*(bord11+blur16) glow + shad5
@@ -121,13 +149,14 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840):
                 parts.append(pop + "{\\alpha&H00&\\1c" + ass_c(col) + "\\3c" + ass_c(col if col != "#FFFFFF" else "#202020") + "}" + t + "{\\fscx100\\fscy100}")
             body = " ".join(parts)
             pos = f"{{\\an5\\pos({x:.0f},{y:.0f})\\fn{FONT_NAME}\\b1\\fs{fs}\\q2}}"
-            ev.append(f"Dialogue: 1,{ts(a)},{ts(b)},Txt,,0,0,0,,{pos}{{\\bord11\\blur16\\shad0}}{body}")
-            body2 = re.sub(r"\\3c&H[0-9A-F]+&", "", body)
-            ev.append(f"Dialogue: 2,{ts(a)},{ts(b)},Txt,,0,0,0,,{pos}{{\\bord3\\shad5\\4c&H000000&\\3c&H101010&}}{body2}")
+            sty = "Box" if fx == "cinematic_box" else "Txt"
+            for li, txt_ in enumerate(_layers(fx, body, pos, W / 2160.0)):
+                ev.append(f"Dialogue: {li + 1},{ts(a)},{ts(b)},{sty},,0,0,0,,{txt_}")
     head = (f"[Script Info]\nScriptType: v4.00+\nPlayResX: {W}\nPlayResY: {H}\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
             "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
             "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-            f"Style: Txt,{FONT_NAME},{fs},&H00F2F2F2,&H00F2F2F2,&H00101010,&H80000000,1,0,0,0,100,100,2,0,1,3,3,5,40,40,0,1\n\n"
+            f"Style: Txt,{FONT_NAME},{fs},&H00F2F2F2,&H00F2F2F2,&H00101010,&H80000000,1,0,0,0,100,100,2,0,1,3,3,5,40,40,0,1\n"
+            f"Style: Box,{FONT_NAME},{fs},&H00F2F2F2,&H00F2F2F2,&H58000000,&H58000000,1,0,0,0,100,100,2,0,3,18,0,5,40,40,0,1\n\n"
             "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     open(path, "w").write(head + "\n".join(ev) + "\n")
     return {"font_px": fs, "pic_rows": [p0, p1], "chunks": rows}

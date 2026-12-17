@@ -311,6 +311,16 @@
        }
       }
      ]
+    },
+    "caption_fx": {
+     "enum": [
+      "current",
+      "soft_glow",
+      "clean_shadow",
+      "thin_outline",
+      "minimal_pro",
+      "cinematic_box"
+     ]
     }
    }
   },
@@ -409,7 +419,7 @@
        "null"
       ],
       "minimum": 3,
-      "maximum": 40
+      "maximum": 45
      },
      "cut_on_beats": {
       "type": [
@@ -488,7 +498,7 @@
      },
      "shot_list": {
       "type": "array",
-      "maxItems": 16,
+      "maxItems": 40,
       "items": {
        "type": "object",
        "properties": {
@@ -501,6 +511,14 @@
         "approx_time": {
          "type": "string",
          "pattern": "^\\d{1,2}:\\d{2}:\\d{2}$"
+        },
+        "hold_sec": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "minimum": 0,
+         "maximum": 6
         }
        }
       }
@@ -510,6 +528,14 @@
        "boolean",
        "null"
       ]
+     },
+     "post_dialogue_hold_sec": {
+      "type": [
+       "number",
+       "null"
+      ],
+      "minimum": 0,
+      "maximum": 4
      }
     }
    }
@@ -562,6 +588,13 @@
      "maxLength": 60
     }
    }
+  },
+  "mode": {
+   "enum": [
+    "standard",
+    "music_only"
+   ],
+   "description": "music_only = no dialogue: scene/montage shots cut on the song beats (YT anime edit style)"
   }
  }
 }
