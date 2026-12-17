@@ -374,7 +374,7 @@ async def upload_repo_backup(c, ch, tmap, title, repo, ref, slug, art):
         (art["tar_path"], f"Full Code Snapshot tar.gz ({art['file_count']} files, no secrets)"),
     ]:
         if fp.stat().st_size > 0:
-            await safe_tg(lambda f=fp, cp=cap: c.send_file(ch, str(f), caption=cp, reply_to=t1), f"up:{f.name[:20]}")
+            await safe_tg(lambda f=fp, cp=cap: c.send_file(ch, str(f), caption=cp, reply_to=t1), f"up:{fp.name[:20]}")
             uploaded += 1
             await asyncio.sleep(1.3)
 
@@ -516,6 +516,8 @@ async def main():
     ok_n = sum(1 for x in summary if x.get("status") == "ok")
     print(f"ALL_DONE:{ok_n}/{len(summary)}", flush=True)
     await c.disconnect()
+    if ok_n < len(summary):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
