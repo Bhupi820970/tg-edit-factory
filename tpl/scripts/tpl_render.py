@@ -193,14 +193,29 @@ def speech_align(audio, caps, end, log=print):
     shutil.rmtree(tmp, ignore_errors=True)
     return caps
 
-def kw_place(cat, c, VW, VH, fs, tw):
+def _pic_rows(cat, VH):
+    """Rows that really hold picture (2.39:1 films sit inside the 16:9 band with black bars): captions go inside them."""
+    try:
+        import cv2, numpy as np
+        cap = cv2.VideoCapture(cat); n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1; acc = None
+        for k in range(12):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * (k + 0.5) / 12)); ok, f = cap.read()
+            if not ok: continue
+            r = f.max(axis=2).max(axis=1).astype(float); acc = r if acc is None else np.maximum(acc, r)
+        ys = np.where(acc > 28)[0]
+        return (int(ys.min()), int(ys.max()) + 1) if len(ys) else (0, VH)
+    except Exception:
+        return (0, VH)
+
+def kw_place(cat, c, VW, VH, fs, tw, py=None):
     """Pick a caption spot INSIDE the picture that never covers a face: try bottom, top, then sides."""
     th = fs * 1.4; M = 60
     faces = []
     for k in (0.15, 0.5, 0.85):
         faces += _faces(cat, c["t0"] + (c["t1"] - c["t0"]) * k, VW, VH)
-    cands = [(VW / 2, VH - 34 - th / 2), (VW / 2, 34 + th / 2), (VW * 0.27, VH - 34 - th / 2), (VW * 0.73, VH - 34 - th / 2),
-             (VW * 0.27, 34 + th / 2), (VW * 0.73, 34 + th / 2), (VW / 2, VH * 0.62)]
+    p0, p1 = py or (0, VH); lo, hi = p1 - 26 - th / 2, p0 + 26 + th / 2      # inside the real picture, never on the black bars
+    cands = [(VW / 2, lo), (VW / 2, hi), (VW * 0.27, lo), (VW * 0.73, lo),
+             (VW * 0.27, hi), (VW * 0.73, hi), (VW / 2, p0 + (p1 - p0) * 0.62)]
     best, bo = None, 1e18
     for (x, y) in cands:
         x = min(max(x, M + tw / 2), VW - M - tw / 2)          # whole text always inside the picture
@@ -219,6 +234,7 @@ def kw_events(tpl, cat, W, top, VW, VH, audio=None, end=None):
     if audio and os.environ.get("KW_ALIGN", "1") != "0" and not tpl.get("kw_locked"):   # locked = word times already exact on this audio
         try: caps = speech_align(audio, caps, end or tpl["duration"])
         except Exception as e: print(f"SA:err {type(e).__name__} {str(e)[:120]}")
+    py = _pic_rows(cat, VH) if cat else (0, VH); print(f"KW:pic {py}")
     chunks = []
     for c in caps:
         for ch in kw_chunks(c["words"], fs, VW - 2 * M): chunks.append(ch)
@@ -228,7 +244,7 @@ def kw_events(tpl, cat, W, top, VW, VH, audio=None, end=None):
         if n + 1 < len(chunks): e = min(e, chunks[n + 1][0][1] - 0.02)
         if e <= a0 + 0.1: e = a0 + 0.1
         txt = " ".join(w[0] for w in ws); tw = text_w(txt, fs)
-        x, y = kw_place(cat, {"t0": a0, "t1": e}, VW, VH, fs, tw) if cat else (VW / 2, VH - 80)
+        x, y = kw_place(cat, {"t0": a0, "t1": e}, VW, VH, fs, tw, py) if cat else (VW / 2, VH - 80)
         rows.append({"text": txt.upper(), "t0": round(a0, 3), "t1": round(e, 3), "x": round(x), "w": round(tw),
                      "words": [[w[0], w[1], w[2]] for w in ws]})
         for k in range(len(ws)):
