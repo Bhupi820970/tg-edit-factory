@@ -784,7 +784,15 @@ def build(srcs, song, plan, cat_entry, out_path):
     def subs_of(k):
         if k not in subs:
             cs = (CACHE_IN.get(k) or {}).get("subs") or []
-            if cs:
+            emb = []
+            if not str(srcs[k]).startswith("http"):
+                tc = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+                emb = [st_ for st_ in infos[k][0]["streams"] if st_["codec_type"] == "subtitle" and st_.get("codec_name") in tc
+                       and (st_.get("tags", {}).get("language", "") in ("eng", "en", "english", "", "und"))]
+            # BiBi Dec 18: Endgame reused cached subtitles (VC:subs). Subtitles inside the file itself come first.
+            if emb:
+                subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
+            elif cs:
                 subs[k] = [(float(a), float(b), str(t)) for a, b, t in cs]; log("VC:subs")
             else:
                 subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
@@ -832,6 +840,17 @@ def build(srcs, song, plan, cat_entry, out_path):
                     tm_ = transcript_match(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), float(ap_), s.get("pad") or [LEAD_PAD, HOLD_DEF], cap, radii=(120, 300, 480))
                     if tm_: break
                 if tm_: m = tm_; ok_ = True; log("M:suboff:fix")
+            # BiBi Dec 18: Endgame had the full movie, and its subtitles contained the planned lines,
+            # but the audio check rejected them (dubbed/Hindi audio or music over the speech).
+            # If both the planned start line and the planned end line match the subtitle text closely,
+            # cut at that subtitle timing instead of failing the edit.
+            if not ok_ and m.get("method") == "subtitle_only" and m.get("st") is not None:
+                from rapidfuzz import fuzz
+                mt_ = norm(m.get("matched") or "")
+                ss_ = fuzz.partial_ratio(norm(s["dialogue_start_text"]), mt_) if mt_ else 0
+                se_ = fuzz.partial_ratio(norm(s.get("dialogue_end_text") or s["dialogue_start_text"]), mt_) if mt_ else 0
+                if ss_ >= 90 and se_ >= 90:
+                    m.update({"verified": True, "unverified": False, "method": "subtitle_exact"}); ok_ = True; log("M:subexact")
         if not ok_:
             q.update({"status": "FAILED", "why": "planned_lines_not_found", "method_seen": m.get("method"),
                       "fail_note": "planned dialogue not found in subtitles/audio with high confidence -> edit not made (no random scene)",

@@ -46,6 +46,29 @@ def ts(s):
 def get_subs(src, info, plan, k=None):
     """priority: OpenSubtitles (fast, works for streamed sources too) -> embedded text track -> whisper (full files only)."""
     stream = str(src).startswith("http")
+    import pysubs2
+    text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+    subs = [s for s in info["streams"] if s["codec_type"] == "subtitle" and s.get("codec_name") in text_codecs]
+    # BiBi Dec 18: the subtitle track inside the downloaded file is timed to that exact file.
+    # Use it before OpenSubtitles, whose timing can belong to a different release.
+    subs = [s for s in subs if (s.get("tags", {}).get("language", "") in ("eng", "en", "english", "", "und"))]
+    subs.sort(key=lambda s: (0 if (s.get("tags", {}).get("language", "") in ("eng", "en", "english")) else 1,
+                             1 if "forced" in json.dumps(s.get("tags", {})).lower() else 0))
+    out = os.path.join(WORK, "subs.srt")
+    if subs and not stream:
+        try:
+            run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", f"0:{subs[0]['index']}", out])
+            ev = pysubs2.load(out)
+            lines = []
+            for e in ev:
+                t = re.sub(r"\{[^}]*\}|<[^>]+>", "", e.text).replace("\\N", " ").strip()
+                if t: lines.append((e.start / 1000, e.end / 1000, t))
+            if lines:
+                log("S:emb")
+                note(stage="subs", n=len(lines), src="embedded")
+                return lines
+        except Exception as e:
+            log(f"S:emb:w:{type(e).__name__}")
     try:
         import opensubtitles as OS
         L = OS.fetch_subs(plan, k)
@@ -54,14 +77,7 @@ def get_subs(src, info, plan, k=None):
         log(f"OS:w:{type(e).__name__}")
     if stream:   # streaming: embedded subs would need the whole file -> scenes are found by whisper on the plan windows
         log("S:stream"); return []
-    import pysubs2
-    text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
-    subs = [s for s in info["streams"] if s["codec_type"] == "subtitle" and s.get("codec_name") in text_codecs]
-    subs.sort(key=lambda s: (0 if (s.get("tags", {}).get("language", "") in ("eng", "en")) else 1,
-                             1 if "forced" in json.dumps(s.get("tags", {})).lower() else 0))
-    out = os.path.join(WORK, "subs.srt")
     if subs:
-        idx = [s["index"] for s in info["streams"]].index(subs[0]["index"])
         run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", f"0:{subs[0]['index']}", out])
         log("S:emb")
     else:

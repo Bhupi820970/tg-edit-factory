@@ -206,8 +206,8 @@ async def from_vault(c, vault, plan, ep, state):
     eng_ids = set(state.get("vault_eng_ids") or [])
     al = any_lang(plan)
     low = set(state.get("vault_lowres") or [])
-    if key in idx and idx[key] not in low and (al or idx[key] in eng_ids) and idx[key] not in set(state.get("vault_noeng") or []):
-        return idx[key], key
+    # BiBi Dec 18: he put the files into Raw_Media_Vault himself. Scan the vault and use the newest matching
+    # file, instead of returning an older indexed file that already failed.
     # whole vault (not just the newest 300). A file already in the vault is ALWAYS used before asking the bot:
     # English-tagged/verified first, then any untagged non-Hindi file (original-language releases carry no "English" tag).
     # Only files proven to have no English audio and no English subtitles (vault_noeng) are skipped.
@@ -221,14 +221,16 @@ async def from_vault(c, vault, plan, ep, state):
         w_, h_ = i.get("w") or 0, i.get("h") or 0
         if (w_ or h_) and not (h_ >= 700 or w_ >= 1200): continue
         lbl = i["name"] + " " + i["caption"]
-        if not al and (_is_hindi_only(lbl) or (m.id in anyl and m.id not in eng_ids)): continue
+        # "Org Hindi" releases carry the original audio too, so do not skip them just because Hindi is in the name.
+        org_dual = bool(re.search(r"\b(org|original)\b", lbl, re.I))
+        if not al and ((_is_hindi_only(lbl) and not org_dual) or (m.id in anyl and m.id not in eng_ids)): continue
         # never a trailer/teaser/short clip as the source (it carries logos and wrong shots): name check + real length check
         if BAD.search(lbl) or (i["size"] or 0) < (MIN_EP if ep is not None else MIN_MOVIE): continue
         if i["dur"] and i["dur"] < (1200 if ep is not None else 3600): continue
         if not matches(plan, lbl, ep, loose=True): continue
-        if al or m.id in eng_ids or ENG_TAG.search(lbl):
-            idx[key] = m.id; return m.id, key
-        if second is None: second = m.id
+        # Telegram returns the newest messages first. The first matching file is the newest one,
+        # which is the file he just added to Raw_Media_Vault.
+        idx[key] = m.id; return m.id, key
     if second is not None:
         idx[key] = second; return second, key
     return None, key
