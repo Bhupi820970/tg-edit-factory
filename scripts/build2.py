@@ -1604,8 +1604,9 @@ def build(srcs, song, plan, cat_entry, out_path):
                     return hit
                 except Exception:
                     return False
-            def _best_action_ts(src_p, t_hint, d_clip):
-                """+-20 s around the plan's time: the most kinetic piece that sits INSIDE one shot (no cut mid-clip)."""
+            def _best_action_ts(src_p, t_hint, d_clip, only_hint=False):
+                """+-20 s around the plan's time: the most kinetic piece that sits INSIDE one shot (no cut mid-clip).
+                only_hint=True checks just the plan's own time (black / credits check) and does not move it."""
                 def probe_(tc):
                     n_ = 8; dd = d_clip + 0.25
                     raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{tc:.2f}", "-i", src_p, "-t", f"{dd:.2f}",
@@ -1626,7 +1627,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                 try:
                     best_t, best_sc = max(0.0, t_hint), -1.0
                     lo_, hi_ = _safe_cur
-                    for off in (0.0, 4.0, -4.0, 9.0, -9.0, 15.0, -15.0, 20.0, -20.0):
+                    for off in ((0.0,) if only_hint else (0.0, 4.0, -4.0, 9.0, -9.0, 15.0, -15.0, 20.0, -20.0)):
                         tc = max(1.0, lo_, t_hint + off)
                         if tc + d_clip > hi_: continue
                         pr = probe_(tc)
@@ -1700,7 +1701,17 @@ def build(srcs, song, plan, cat_entry, out_path):
                 if j >= len(moments):   # moments used up: spread fresh unique picks over the whole safe range (no +2.5 s loop)
                     lo_g, hi_g = _safe_cur
                     t = lo_g + ((j * 0.6180339887 + 0.137 * (j // len(moments))) % 1.0) * max(1.0, hi_g - lo_g - d)
-                tcl_ = _clamp(k, t, d); t = _best_action_ts(srcs[k], tcl_, d)
+                tcl_ = _clamp(k, t, d)
+                # BiBi Dec 18: a montage shot written in the plan keeps the plan's own time. It is checked once
+                # for black frames or credit text. Only if that spot is unusable, or repeats footage already used,
+                # does the search around it run. This also avoids probing up to 9 nearby spots for every shot.
+                t = None
+                if j < len(moments) and _safe_cur[0] <= tcl_ <= _safe_cur[1] - d and _free(k, tcl_, d):
+                    t = _best_action_ts(srcs[k], tcl_, d, only_hint=True)
+                    if t is not None:
+                        t = tcl_; log("MN:plantime")
+                if t is None:
+                    t = _best_action_ts(srcs[k], tcl_, d)
                 if t is None: t = tcl_ + 9999.0       # forces a fresh pick below
                 tries = 0
                 while (not _free(k, t, d) or not (_safe_cur[0] <= t <= _safe_cur[1] - d)) and tries < 40:
