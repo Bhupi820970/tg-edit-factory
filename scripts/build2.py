@@ -560,6 +560,58 @@ def mono(caps, dur):
         out.append((a, min(max(b, a + 0.08), dur), w)); prev = a
     return out
 
+def align_heard(caption, ws, dur, cues=None, max_gap=1.5):
+    """Subtitle wording timed by the words heard in the clip's own audio.
+    A caption word that matches a heard word takes that word's time, so the caption shows while that word is
+    spoken. Unmatched words keep their place using the matched words around them. If only part of the line
+    matches, the subtitle cue times are shifted by the offset measured from the matched words, so no subtitle
+    word is dropped and none is placed at an offset subtitle time."""
+    from rapidfuzz import fuzz
+    a = [norm(w).replace(" ", "") for w in caption]
+    b = [str(w[2]) for w in ws]
+    if not a or not b: return [], len(a)
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    t = [None] * len(a)
+    for blk in sm.get_matching_blocks():
+        for q in range(blk.size):
+            t[blk.a + q] = (ws[blk.b + q][0], ws[blk.b + q][1])
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "replace" and i2 - i1 == j2 - j1:
+            for q in range(i2 - i1):
+                if fuzz.ratio(a[i1 + q], b[j1 + q]) >= 60:
+                    t[i1 + q] = (ws[j1 + q][0], ws[j1 + q][1])
+    known = [i for i, x in enumerate(t) if x]
+    if not known: return [], len(a)
+    # few matches: keep all subtitle words, move the subtitle cue times by the offset of the matched words
+    if len(known) / len(a) < 0.5 and cues and len(cues) == len(a):
+        offs = [t[i][0] - float(cues[i][0]) for i in known]
+        off = statistics.median(offs)
+        out = [(max(0.0, float(ca) + off), min(dur, max(float(cb) + off, float(ca) + off + 0.1)), w)
+               for ca, cb, w in cues if -0.05 <= float(ca) + off < dur - 0.05]
+        return out, len(a) - len(known)
+    if len(known) / len(a) < 0.5:
+        return [], len(a) - len(known)
+    for i in range(len(a)):
+        if t[i]: continue
+        prv = max([k for k in known if k < i], default=None)
+        nxt = min([k for k in known if k > i], default=None)
+        if prv is not None and nxt is not None:
+            g0, g1 = t[prv][1], t[nxt][0]
+            span = nxt - prv
+            step = max(0.0, (g1 - g0)) / span
+            st_ = g0 + step * (i - prv - 1)
+            t[i] = (st_, max(st_ + 0.1, st_ + step))
+        elif prv is not None:
+            st_ = t[prv][1] + 0.05 * (i - prv)
+            t[i] = (st_, st_ + 0.25)
+        else:
+            st_ = t[nxt][0] - 0.3 * (nxt - i)
+            t[i] = (st_, st_ + 0.25)
+    missing = sum(1 for x in t if x is None)
+    out = [(max(0.0, x[0]), min(dur, max(x[1], x[0] + 0.1)), w) for x, w in zip(t, caption)
+           if x is not None and -0.05 <= x[0] < dur - 0.05]
+    return out, missing
+
 def align(caption, ws, dur):
     """subtitle words get whisper times (forced-alignment style), gaps interpolated."""
     a = [norm(w) for w in caption]; b = [w[2] for w in ws]
@@ -1052,17 +1104,13 @@ def build(srcs, song, plan, cat_entry, out_path):
                     tm_ = transcript_match(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), float(ap_), s.get("pad") or [LEAD_PAD, HOLD_DEF], cap, radii=(120, 300, 480))
                     if tm_: break
                 if tm_: m = tm_; ok_ = True; log("M:suboff:fix")
-            # BiBi Dec 18: Endgame had the full movie, and its subtitles contained the planned lines,
-            # but the audio check rejected them (dubbed/Hindi audio or music over the speech).
-            # If both the planned start line and the planned end line match the subtitle text closely,
-            # cut at that subtitle timing instead of failing the edit.
+            # BiBi Dec 18: a subtitle text match alone used to be accepted here ("subtitle_exact")
+            # even when the clip's own audio did not say the planned lines. Subtitle timing from a different
+            # release then cut a different scene, and the captions showed over other shots.
+            # Dialogue edits use English audio, so the cut must be confirmed by the audio. If the audio search
+            # above did not find the planned lines, the block fails instead of cutting an unconfirmed scene.
             if not ok_ and m.get("method") in ("subtitle_only", "subtitle_start_only") and m.get("st") is not None:
-                from rapidfuzz import fuzz
-                mt_ = norm(m.get("matched") or "")
-                ss_ = fuzz.partial_ratio(norm(s["dialogue_start_text"]), mt_) if mt_ else 0
-                se_ = fuzz.partial_ratio(norm(s.get("dialogue_end_text") or s["dialogue_start_text"]), mt_) if mt_ else 0
-                if ss_ >= 90 and se_ >= 90:
-                    m.update({"verified": True, "unverified": False, "method": "subtitle_exact"}); ok_ = True; log("M:subexact")
+                log("M:subunconf")
         if not ok_:
             q.update({"status": "FAILED", "why": "planned_lines_not_found", "method_seen": m.get("method"),
                       "fail_note": "planned dialogue not found in subtitles/audio with high confidence -> edit not made (no random scene)",
@@ -1270,21 +1318,24 @@ def build(srcs, song, plan, cat_entry, out_path):
             cue_shift = float(m.get("cue_st", m["st"])) - float(m["st"])
             cue_caps = [(a + cue_shift, b + cue_shift, w) for a, b, w in (m.get("cues") or []) if -0.05 <= a + cue_shift < d - 0.05]
             cue_caps = [(max(0.0, a), min(d, b), w) for a, b, w in cue_caps]
-            if meth_ == "subtitle+vocals":
-                caps, n_interp = align(m["caption"], ws_clip, d)
-            elif meth_.startswith("subtitle") and cue_caps:
-                # BiBi Dec 18: when the lines were accepted from the file's English subtitles (for example Japanese
-                # audio), show those subtitle words at the subtitle cue times, instead of words guessed from that audio.
-                caps = list(cue_caps)
-                n_interp = 0; tsrc = "subtitle_cues"
-            if (not caps or n_interp / max(1, len(caps)) > 0.3) and m.get("caption") and cue_caps:
-                # BiBi Dec 18 (Demon Slayer "I'm sorry" repeat): when Whisper could not line up the subtitle words,
-                # the captions used to be replaced by whatever Whisper guessed from the audio. On Japanese or noisy
-                # audio that guess made up lines that are not in the scene, and repeated them ("I'm sorry", "I'm not
-                # taking my time"). Use the subtitle text at the subtitle times instead.
+            # BiBi Dec 18: every dialogue clip keeps the subtitle wording, but each caption word is
+            # timed by the words actually heard in this cut clip's audio. Subtitle cue times were used before
+            # for subtitle matches, and when those times came from a different release the captions showed on
+            # the wrong scene while the speaking scene had none.
+            cap_txt = list(m.get("caption") or [])
+            cue_words = list(cue_caps)
+            if not cap_txt and cue_words:
+                cap_txt = [w for _, _, w in cue_words]
+            if cap_txt and ws_clip:
+                caps, n_interp = align_heard(cap_txt, ws_clip, d, cues=cue_words if len(cue_words) == len(cap_txt) else None)
+                tsrc = "vocals"
+            if not caps and ws_clip:
+                # the subtitle words could not be tied to the audio: caption the words actually heard in this clip,
+                # at the time they are heard, so the speaking moment still has its subtitle
+                caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if -0.05 <= a < d - 0.05]
+                n_interp = 0; tsrc = "whisper_words"; log("CAP:heard")
+            if not caps and cue_caps and not ws_clip:
                 caps = list(cue_caps); n_interp = 0; tsrc = "subtitle_cues"; log("CAP:sub")
-            if not caps or (n_interp / max(1, len(caps)) > 0.3 and tsrc != "subtitle_cues"):
-                caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if a < d - 0.05]; n_interp = 0; tsrc = "whisper_words"
             if tsrc != "subtitle_cues":
                 caps = speech_only(caps, ws_clip)
                 try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
