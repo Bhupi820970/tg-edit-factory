@@ -68,7 +68,27 @@ def pcm(src, start, dur, sr=16000, ch=1, af=None):
 _M = {}
 class W(str):
     raw = ""
+_WORDS_CACHE = {}
 def words_of(arr, model="small.en", vad=True):
+    """Whisper word timings. BiBi Dec 18: the same clip audio is transcribed several times in one render
+    (matching, trimming, captions, sync checks). Reuse the result for identical audio so it is not recomputed."""
+    import hashlib
+    a_ = np.ascontiguousarray(np.asarray(arr, dtype=np.float32))
+    ck = (model, bool(vad), a_.shape, hashlib.sha1(a_.tobytes()).hexdigest())
+    hit = _WORDS_CACHE.get(ck)
+    if hit is not None:
+        return [(x, y, _copy_word(w)) for x, y, w in hit]
+    out = _words_of_uncached(arr, model, vad)
+    if len(_WORDS_CACHE) >= 400:
+        _WORDS_CACHE.pop(next(iter(_WORDS_CACHE)))
+    _WORDS_CACHE[ck] = [(x, y, _copy_word(w)) for x, y, w in out]
+    return out
+
+def _copy_word(w):
+    x = W(str(w)); x.raw = getattr(w, "raw", "")
+    return x
+
+def _words_of_uncached(arr, model="small.en", vad=True):
     from faster_whisper import WhisperModel
     if model not in _M:
         _M[model] = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
