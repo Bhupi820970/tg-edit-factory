@@ -372,6 +372,143 @@ def cached_block(src, L, s, hit, cap):
         note(stage="vc_block", err=type(e).__name__)
         return None
 
+
+def _align_model():
+    from faster_whisper import WhisperModel
+    if "small.en" not in _M:
+        _M["small.en"] = WhisperModel("small.en", device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+    return _M["small.en"]
+
+def forced_align(arr, text):
+    """BiBi Dec 19: line up the planned words with the clip's own audio and return each word's time and
+    how well the audio supports it. Whisper's transcription can miss words under music or battle sound,
+    but this alignment still measures whether the planned words are spoken there."""
+    from faster_whisper.tokenizer import Tokenizer
+    from faster_whisper.audio import pad_or_trim
+    a = np.asarray(arr, dtype=np.float32)
+    if len(a) < 16000 // 2 or not str(text).strip(): return []
+    a = a[:16000 * 29]
+    model = _align_model()
+    tok = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language="en")
+    feats = pad_or_trim(model.feature_extractor(a))
+    enc = model.encode(feats)
+    n_frames = min(int(len(a) / 16000 * 100), 3000)
+    tokens = tok.encode(" " + str(text).strip())
+    al = model.find_alignment(tok, [tokens], enc, n_frames)[0]
+    out = []
+    for w in al:
+        raw = str(w["word"]).strip()
+        if any(c.isalnum() for c in raw):
+            x = W(norm(raw).replace(" ", "")); x.raw = raw
+            out.append((float(w["start"]), float(w["end"]), x, float(w["probability"])))
+    return out
+
+def align_confidence(words):
+    """fraction of aligned words the audio supports, and the median support of the longer words.
+    A word stretched over several seconds is not counted as supported, because its time is not reliable."""
+    if not words: return 0.0, 0.0
+    def ok_(a, b, p):
+        return p >= 0.3 and (b - a) <= 1.5
+    frac = sum(1 for a, b, w, p in words if ok_(a, b, p)) / len(words)
+    content = [p if (b - a) <= 1.5 else 0.0 for a, b, w, p in words if len(str(w)) >= 4]
+    ps = [p if (b - a) <= 1.5 else 0.0 for a, b, w, p in words]
+    med = float(np.median(content if content else ps))
+    return frac, med
+
+ALIGN_FRAC_MIN, ALIGN_MED_MIN = 0.5, 0.3
+
+def _fix_align_times(words):
+    """Alignment can stretch a word backwards over silence before it. Keep such a word next to its end,
+    and put words the audio does not support between the supported words around them."""
+    out = []
+    for a, b, w, p in words:
+        if b - a > 1.5:
+            a = max(a, b - min(1.0, 0.12 * max(1, len(str(w)))))
+        out.append([a, max(b, a + 0.08), w, p])
+    good = [i for i, x in enumerate(out) if x[3] >= 0.3]
+    if good:
+        for i, x in enumerate(out):
+            if x[3] >= 0.3: continue
+            prv = max([g for g in good if g < i], default=None)
+            nxt = min([g for g in good if g > i], default=None)
+            if prv is not None and nxt is not None:
+                g0, g1 = out[prv][1], out[nxt][0]
+                step = max(0.0, g1 - g0) / (nxt - prv)
+                x[0] = g0 + step * (i - prv - 1); x[1] = max(x[0] + 0.08, x[0] + step)
+            elif prv is not None:
+                x[0] = out[prv][1] + 0.02; x[1] = x[0] + 0.25
+            elif nxt is not None:
+                x[1] = max(0.0, out[nxt][0] - 0.02); x[0] = max(0.0, x[1] - 0.25)
+    return [(a, b, w, p) for a, b, w, p in out]
+
+def alignment_find(src, text, centers, win, pad, cap):
+    """Search short windows around the candidate places (subtitle match, plan time, offset-corrected subtitle time)
+    and keep the place where the clip's audio best supports the planned words. The chosen place is aligned
+    again in a window that starts close to the words, and it is kept only if both alignments put the words
+    at the same time."""
+    best = None
+    seen = []
+    cache = {}
+    def get(t0, dur, kind):
+        key_ = (round(t0, 2), round(dur, 2), kind)
+        if key_ not in cache:
+            try:
+                arr = vocals(src, t0, dur) if kind == "vox" else pcm(src, t0, dur)
+                cache[key_] = forced_align(arr, text)
+            except Exception as e:
+                note(stage="align_find", err=type(e).__name__); cache[key_] = []
+        return cache[key_]
+    for c in centers:
+        if c is None: continue
+        for off in (0.0, -4.0, 4.0, -8.0, 8.0, -12.0, 12.0, -16.0, 16.0):
+            t0 = max(0.0, float(c) + off - 2.0)
+            if any(abs(t0 - x) < 1.0 for x in seen): continue
+            seen.append(t0)
+            for kind in ("vox", "raw"):
+                words = get(t0, win, kind)
+                frac, med = align_confidence(words)
+                if frac < ALIGN_FRAC_MIN or med < ALIGN_MED_MIN: continue
+                score = frac + med
+                if best is None or score > best[0]:
+                    best = (score, t0, words, frac, med, kind)
+                if kind == "vox" and frac >= 0.7 and med >= 0.5:
+                    break
+    if best is None: return None
+    _, t0, words, frac, med, kind = best
+    fixed = _fix_align_times(words)
+    sup = [x for x in fixed if x[3] >= 0.3] or fixed
+    # second alignment in a window that begins shortly before the supported words
+    t1 = max(0.0, t0 + sup[0][0] - 1.0)
+    dur1 = min(29.0, max(4.0, (sup[-1][1] - sup[0][0]) + 3.0))
+    words2 = get(t1, dur1, kind)
+    frac2, med2 = align_confidence(words2)
+    if frac2 < ALIGN_FRAC_MIN or med2 < ALIGN_MED_MIN:
+        return None
+    fixed2 = _fix_align_times(words2)
+    sup2 = [x for x in fixed2 if x[3] >= 0.3] or fixed2
+    diffs = []
+    for a1, b1, w1, p1 in sup:
+        for a2, b2, w2, p2 in sup2:
+            if str(w1) == str(w2):
+                diffs.append(abs((t0 + b1) - (t1 + b2)))
+                break
+    if not diffs or statistics.median(diffs) > 0.6:
+        return None
+    use_t, use = (t1, fixed2)
+    first = use[0][0]; last = max(w[1] for w in use)
+    st = max(0.0, use_t + first - float(pad[0]))
+    en = use_t + last + float(pad[-1])
+    if en - st > cap and en - st > 48.0: en = st + cap
+    seg = []
+    for a, b, w, p in use:
+        x = W(str(w)); x.raw = getattr(w, "raw", "") or str(w)
+        seg.append((use_t + a - st, use_t + max(b, a + 0.08) - st, x))
+    return {"st": st, "en": en, "ws": seg, "caption": [getattr(w, "raw", "") or str(w) for _, _, w in seg],
+            "cues": [], "cue_st": st, "ws_st": st, "verified": True, "unverified": False,
+            "method": "forced_alignment", "align_frac": round(frac2, 2), "align_med": round(med2, 3),
+            "align_audio": kind, "matched": text[:300],
+            "heard": " ".join(getattr(w, "raw", "") or str(w) for _, _, w in seg)[:300]}
+
 def subtitle_spot_check(src, L, start_txt, end_txt, pad, cap, avoid=None):
     """BiBi Dec 18: before a long audio search (up to +-8 min), check the short audio at every place in the
     whole subtitle track where the planned start line appears. The audio still has to say the planned lines."""
@@ -1241,7 +1378,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             if not want_ or not got_: return 0.0
             sm_ = difflib.SequenceMatcher(None, want_, got_, autojunk=False)
             return sum(b_.size for b_ in sm_.get_matching_blocks()) / len(want_)
-        ok_ = bool(m.get("verified")) and m.get("method") in ("subtitle+vocals", "vocals_transcript")
+        ok_ = bool(m.get("verified")) and m.get("method") in ("subtitle+vocals", "vocals_transcript", "forced_alignment")
         if not ok_ and m.get("method") in ("subtitle_only", "subtitle_start_only") and m.get("st") is not None:
             hw_ = src_words(srcs[k], m["st"], m["en"] - m["st"])
             ht_ = " ".join(str(w[2]) for w in hw_)
@@ -1260,8 +1397,35 @@ def build(srcs, song, plan, cat_entry, out_path):
             # release then cut a different scene, and the captions showed over other shots.
             # Dialogue edits use English audio, so the cut must be confirmed by the audio. If the audio search
             # above did not find the planned lines, the block fails instead of cutting an unconfirmed scene.
-            if not ok_ and m.get("method") in ("subtitle_only", "subtitle_start_only") and m.get("st") is not None:
-                log("M:subunconf")
+        if not ok_:
+            # BiBi Dec 19: Endgame's "I am... inevitable." and "And I... Iron Man." were found in the subtitles,
+            # but transcription did not confirm them, so the whole edit failed. Check those places again by
+            # lining the planned words up with the clip's audio. Only a place where the audio supports the
+            # planned words is used, and the caption times come from that same audio alignment.
+            log("M:aligntry")
+            txt_ = " ".join(m.get("caption") or []) or (s["dialogue_start_text"] + " " + (s.get("dialogue_end_text") or ""))
+            if s["dialogue_start_text"].strip() == (s.get("dialogue_end_text") or "").strip():
+                txt_ = " ".join(m.get("caption") or []) or s["dialogue_start_text"]
+            centers_ = [m.get("st") if m.get("method") in ("subtitle_only", "subtitle_start_only") else None, ap]
+            # subtitle-file offset measured from blocks of this same source whose audio already confirmed them
+            offs_ = []
+            for _ck, _cs, _cm, _cq in clips:
+                if _ck != k: continue
+                try:
+                    cand_ = [c for c in sub_cands(Ls, _cs["dialogue_start_text"], None) if c[0] >= 85]
+                    if not cand_ or not _cm.get("ws"): continue
+                    sub_t_ = min((Ls[c[1]][0] for c in cand_), key=lambda t: abs(t - float(_cm["st"])))
+                    aud_t_ = float(_cm.get("ws_st", _cm["st"])) + float(_cm["ws"][0][0])
+                    if abs(aud_t_ - sub_t_) <= 600: offs_.append(aud_t_ - sub_t_)
+                except Exception:
+                    pass
+            if offs_ and m.get("st") is not None and m.get("method") in ("subtitle_only", "subtitle_start_only"):
+                centers_.append(float(m.get("cue_st", m["st"])) + statistics.median(offs_))
+            _span_ = (float(m["en"]) - float(m["st"])) if (m.get("st") is not None and m.get("en") is not None) else 0.0
+            win_ = min(29.0, max(8.0, cap + 6.0, _span_ + 6.0))
+            af_ = alignment_find(srcs[k], txt_, centers_, win_, s.get("pad") or [LEAD_PAD, HOLD_DEF], cap)
+            if af_:
+                m = af_; ok_ = True; log("M:align")
         if not ok_:
             q.update({"status": "FAILED", "why": "planned_lines_not_found", "method_seen": m.get("method"),
                       "fail_note": "planned dialogue not found in subtitles/audio with high confidence -> edit not made (no random scene)",
@@ -1288,6 +1452,8 @@ def build(srcs, song, plan, cat_entry, out_path):
         QA["fail_note"] = "planned dialogue line(s) not found with high confidence: " + ", ".join(str(b.get("order")) for b in QA["blocks"] if b.get("status") == "FAILED")
         log("PF:x"); raise RuntimeError("planned dialogue not found")
     for _k, s, m, _q in clips:      # no dead footage: start ~0.7 s before the FIRST PLANNED word, end 1-2 s after the LAST one
+        if m.get("method") == "forced_alignment":
+            continue    # BiBi Dec 19: these clip edges already come from the audio alignment of the planned words
         try:
             d0 = float(m["en"]) - float(m["st"])
             wsc = src_words(srcs[_k], float(m["st"]), d0)       # the cut clip's own audio (vocals stem)
@@ -1545,6 +1711,44 @@ def build(srcs, song, plan, cat_entry, out_path):
                     ws_clip = mw_
                     tsrc = "matched_audio"
                     log("CAP:matched")
+            if meth_ == "forced_alignment" and m.get("ws"):
+                # BiBi Dec 19: this clip was confirmed by lining the planned words up with its own audio,
+                # so caption those planned words at the times that alignment found in this audio.
+                _wsh = float(m.get("ws_st", m["st"])) - float(m["st"])
+                al_caps = []
+                for a_, b_, w_ in m["ws"]:
+                    a2_, b2_ = float(a_) + _wsh, float(b_) + _wsh
+                    if -0.05 <= a2_ < d - 0.05:
+                        al_caps.append((max(0.0, a2_), min(d, max(b2_, a2_ + 0.08)), getattr(w_, "raw", "") or str(w_)))
+                if al_caps:
+                    caps = al_caps; n_interp = 0; tsrc = "forced_alignment"
+                    ws_clip = [(a_, b_, w_) for a_, b_, w_ in al_caps]
+                    log("CAP:align")
+            if meth_ != "forced_alignment" and cap_txt and d <= 29.0:
+                # BiBi Dec 19: for every dialogue clip, line the caption words up with this clip's own audio.
+                # Use those times only when the audio supports the caption words, so captions stay on the speech
+                # in later videos too. Otherwise keep the caption times found above from words heard in the clip.
+                try:
+                    _atxt = " ".join(str(w) for w in cap_txt)
+                    _abest = None
+                    for _kind in ("vox", "raw"):
+                        _arr = vocals(srcs[k], m["st"], d) if _kind == "vox" else pcm(srcs[k], m["st"], d)
+                        _aw = forced_align(_arr, _atxt)
+                        _af, _am = align_confidence(_aw)
+                        if _af >= ALIGN_FRAC_MIN and _am >= ALIGN_MED_MIN and (_abest is None or _af + _am > _abest[0]):
+                            _abest = (_af + _am, _aw)
+                        if _kind == "vox" and _af >= 0.7 and _am >= 0.5: break
+                    if _abest is not None:
+                        _afx = _fix_align_times(_abest[1])
+                        _ac = [(max(0.0, a_), min(d, max(b_, a_ + 0.08)), getattr(w_, "raw", "") or str(w_))
+                               for a_, b_, w_, _p in _afx if -0.05 <= a_ < d - 0.05]
+                        if _ac:
+                            caps = _ac; n_interp = 0; tsrc = "forced_alignment"
+                            ws_clip = [(a_, b_, w_) for a_, b_, w_ in _ac]
+                            meth_ = "forced_alignment"
+                            log("CAP:align")
+                except Exception as e:
+                    note(stage="cap_align", err=type(e).__name__)
             if not caps:
                 # no word was heard in this clip by any audio pass: show no caption here rather than a subtitle-file time
                 log("CAP:noheard")
@@ -1552,11 +1756,17 @@ def build(srcs, song, plan, cat_entry, out_path):
             caps = speech_only(caps, ws_clip)
             try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
             except Exception as e: note(stage="snap", err=type(e).__name__)
-            caps = resync(srcs[k], m["st"], d, caps)
+            if tsrc != "forced_alignment":
+                caps = resync(srcs[k], m["st"], d, caps)
             caps = dedupe_consecutive_caps(caps)
             caps = mono(caps, d)
             qb[s["order"]]["caption_timing"] = tsrc
-            caps, med, nm, sync_fixed = realign_if_drift(srcs[k], m["st"], d, caps)
+            if tsrc == "forced_alignment":
+                # caption times already come from lining the words up with this clip's audio; a second
+                # speech-recognition pass that missed these words must not move them
+                med, nm, sync_fixed = None, 0, False
+            else:
+                caps, med, nm, sync_fixed = realign_if_drift(srcs[k], m["st"], d, caps)
             QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc, "fixed": sync_fixed})
             # tighten dead gaps (> GAP_MAX s) between two lines: the clip is cut into speech runs played back to back
             runs_, cur_ = [], None
