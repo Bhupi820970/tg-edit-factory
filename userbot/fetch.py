@@ -179,7 +179,7 @@ def rank(line, year=None):
 # BiBi Dec 18: dialogue edits require English audio (no Japanese-only / Hindi-only audio).
 # Multi-audio releases (e.g. English + Hindi + Japanese) must be kept because they include English.
 HINDI_ONLY = re.compile(r"\b(hindi|hin|tamil|tam|telugu|tel|malayalam|kannada|punjabi|bengali|bhojpuri|urdu|japanese|jap|jpn)\b", re.I)
-ENG_TAG = re.compile(r"\b(?:eng(?:lish)?(?![\s._-]*subs?\b)|dual|multi(?:[\s\-]*audio)?|multiaudio)\b", re.I)
+ENG_TAG = re.compile(r"\b(?:eng(?:lish)?(?![\s._-]*sub(?:s|titles?)?\b)|dual|multi(?:[\s\-]*audio)?|multiaudio)\b", re.I)
 
 def _is_hindi_only(text):
     t = text or ""
