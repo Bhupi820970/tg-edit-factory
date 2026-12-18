@@ -173,11 +173,13 @@ def rank(line, year=None):
     sz = int(float(m.group(1)) * (1024 ** 3 if m.group(2).upper() == "GB" else 1024 ** 2)) if m else 0
     yr_hit = 1 if (year and str(year) in line) else 0
     pref_sz = 1 if (not sz or sz <= MAX_PREF) else 0
-    eng_hit = 1 if re.search(r"\b(eng|english|dual)\b", line, re.I) else 0
+    eng_hit = 1 if ENG_TAG.search(line) else 0
     return (has_q, eng_hit, yr_hit, res, codec, pref_sz, sz), sz
 
-HINDI_ONLY = re.compile(r"\b(hindi|hin|tamil|tam|telugu|tel|malayalam|kannada|punjabi|bengali|bhojpuri|urdu)\b", re.I)
-ENG_TAG = re.compile(r"\b(eng|english|dual)\b", re.I)
+# BiBi Dec 18: dialogue edits require English audio (no Japanese-only / Hindi-only audio).
+# Multi-audio releases (e.g. English + Hindi + Japanese) must be kept because they include English.
+HINDI_ONLY = re.compile(r"\b(hindi|hin|tamil|tam|telugu|tel|malayalam|kannada|punjabi|bengali|bhojpuri|urdu|japanese|jap|jpn)\b", re.I)
+ENG_TAG = re.compile(r"\b(?:eng(?:lish)?(?![\s._-]*subs?\b)|dual|multi(?:[\s\-]*audio)?|multiaudio)\b", re.I)
 
 def _is_hindi_only(text):
     t = text or ""
@@ -247,12 +249,21 @@ async def from_vault(c, vault, plan, ep, state):
         if (w_ or h_) and not (h_ >= 700 or w_ >= 1200): continue
         lbl = i["name"] + " " + i["caption"]
         # "Org Hindi" releases carry the original audio too, so do not skip them just because Hindi is in the name.
-        org_dual = bool(re.search(r"\b(org|original)\b", lbl, re.I))
+        org_dual = bool(re.search(r"\b(org|original)\b", lbl, re.I)) and not bool(re.search(r"\b(japanese|jap|jpn)\b", lbl, re.I))
         if not al and ((_is_hindi_only(lbl) and not org_dual) or (m.id in anyl and m.id not in eng_ids)): continue
         # never a trailer/teaser/short clip as the source (it carries logos and wrong shots): name check + real length check
         if BAD.search(lbl) or (i["size"] or 0) < (MIN_EP if ep is not None else MIN_MOVIE): continue
         if i["dur"] and i["dur"] < (1200 if ep is not None else 3600): continue
         if not matches(plan, lbl, ep, loose=True): continue
+        # Verify dialogue-edit vault files actually have English audio (skips cached Japanese-only files).
+        if not al:
+            lc = await _lang_check(c, m)
+            if lc == "no":
+                noeng = set(state.get("vault_noeng") or [])
+                noeng.add(m.id)
+                state["vault_noeng"] = sorted(noeng)[-500:]
+                log("V:noeng")
+                continue
         # Telegram returns the newest messages first. The first matching file is the newest one,
         # which is the file he just added to Raw_Media_Vault.
         idx[key] = m.id; return m.id, key
@@ -298,7 +309,7 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
         qt = (re.search(r"2160p|4k|uhd|1080p|720p|480p", line, re.I) or [""])[0].lower()
         if BAD.search(line): rej.append(("bad", qt, BAD.search(line).group(0).lower())); continue
         # "Org Hindi" releases carry the original audio too, so keep them when the bot lists them.
-        org_dual = bool(re.search(r"\b(org|original)\b", line, re.I))
+        org_dual = bool(re.search(r"\b(org|original)\b", line, re.I)) and not bool(re.search(r"\b(japanese|jap|jpn)\b", line, re.I))
         if not al and _is_hindi_only(line) and not org_dual: rej.append(("hin", qt)); continue
         if not matches(plan, line, ep, loose): rej.append(("nomatch", qt)); continue
         k, sz = rank(line, plan.get("year"))
@@ -324,7 +335,7 @@ LANG_EN = re.compile(r"\b(eng|en|english)\b", re.I)
 async def _lang_check(c, msg):
     """Userbot-side language check right when the bot sends a file: reads only the first few MB
     (MKV/MP4 headers hold the track list), never the whole file.
-    'eng' = English audio or English subtitles inside; 'no' = every track tagged with another language; 'unk' = untagged."""
+    'eng' = English audio inside (including Multi Audio with English); 'no' = non-English audio only (e.g. Japanese/Hindi); 'unk' = untagged."""
     import subprocess, json as _j
     tmp = "lang_head.bin"
     try:
@@ -342,26 +353,14 @@ async def _lang_check(c, msg):
         except OSError: pass
     def tag(s): return ((s.get("tags") or {}).get("language", "") + " " + (s.get("tags") or {}).get("title", "")).lower()
     auds = [tag(s) for s in ss if s.get("codec_type") == "audio"]
-    subs = [tag(s) for s in ss if s.get("codec_type") == "subtitle"]
+    # BiBi Dec 18: dialogue edits require English audio (never Japanese-only audio, even if English subs exist).
+    # Multi-audio files (e.g. Hindi + Japanese + English) pass here because one audio stream is English.
     if any(LANG_EN.search(t) for t in auds): return "eng"
-    # BiBi Dec 18: Demon Slayer S02E07 was labelled JAPANESE. A file with English subtitles inside can still
-    # locate the planned lines, so English subtitles make it usable even when the audio is Japanese.
-    eng_sub = any(re.search(r"\b(eng|en|english)\b", t) for t in subs)
-    if eng_sub: return "eng"
-    # BiBi Dec 18: JJK was rejected with B:lang:no. The renderer can read text subtitles that have no
-    # language tag (empty or "und"), so such a file can still match the planned lines. Keep it;
-    # the dialogue check later rejects it if those subtitles do not contain the planned lines.
-    text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
-    untagged_text_sub = any(
-        s.get("codec_type") == "subtitle" and s.get("codec_name") in text_codecs
-        and (s.get("tags") or {}).get("language", "").lower() in ("", "und")
-        for s in ss)
-    if untagged_text_sub: return "eng"
     if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"
     if any(LANG_NON_EN.search(t) for t in auds) and not any(not t.strip() for t in auds): return "no"
     nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or "")).replace(".", " ").replace("_", " ")
-    if re.search(r"\b(hindi|hin|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|urdu)\b", nm, re.I) and not re.search(r"\b(eng|english|multi|dual)\b", nm, re.I):
-        return "no"                              # Hindi/other-language-only release: blocked for good
+    if HINDI_ONLY.search(nm) and not ENG_TAG.search(nm):
+        return "no"                              # Hindi/Japanese/other-language-only release: blocked for good
     return "unk"
 
 async def from_bot(c, vault, plan, ep, state):
@@ -425,7 +424,7 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             break
     if not cands: return None
     msg = None; best_hd = None
-    for _, line, action, reply_msg in cands[:3]:   # max 3 file requests per title
+    for _, line, action, reply_msg in cands[:5]:   # try up to 5 files per bot before falling back to next bot
         note(stage="fetch", pick=line)
         last2 = await c.get_messages(bot, limit=1); base2 = max(reply_msg.id, last2[0].id if last2 else 0)
         await asyncio.sleep(random.uniform(5, 12))
@@ -475,7 +474,7 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             if any_lang(plan):                   # music_only: any audio language is fine
                 msg = got; break
             lc = await _lang_check(c, got); log(f"B:lang:{lc}")
-            if lc == "no":                       # no English audio and no English subtitles: try the next file, never store it
+            if lc == "no":                       # no English audio (e.g. Japanese/Hindi only): try the next file, never store it
                 note(stage="fetch", rejected_noeng=vi.get("name")); continue
             msg = got; break
         log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")})
