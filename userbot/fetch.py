@@ -12,9 +12,12 @@ BOT = os.environ.get("FILTER_BOT", "")                  # old bot username (secr
 # An entry is a username, or "name:<chat title words>" resolved from the account's own dialogs at run time.
 FALLBACK_BOTS = os.environ.get("FALLBACK_FILTER_BOTS", "")
 
+from common import is_language_free
+
 def any_lang(plan):
-    """music_only edits (no dialogue) accept any audio language; dialogue edits need English audio."""
-    return (plan.get("mode") or "") == "music_only"
+    """BiBi Dec 18: music_only / language_free / dialogue-free edits accept any audio language (Firefly-style);
+    dialogue edits need English audio. Shared definition in scripts/common.py."""
+    return is_language_free(plan)
 MIN_MOVIE, MIN_EP = 300 * 1024 ** 2, 50 * 1024 ** 2
 MAX_PREF, MAX = 3 * 1024 ** 3, 8 * 1024 ** 3
 QRE = re.compile(r"(1080p|2160p|4k|uhd)", re.I)

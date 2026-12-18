@@ -78,6 +78,7 @@ def normalize_v2(p):
     hlist = list(hw.keys()) if isinstance(hw, dict) else list(hw)
     sea = next((s.get("season") for s in p["sources"] if s.get("season") is not None), None)
     return {
+        "language_free": p.get("language_free") is True,
         "v": 2, "job_id": p["job_id"], "history_key": p["history_key"],
         "date": p["job_id"][-10:] if re.search(r"\d{4}-\d{2}-\d{2}$", p["job_id"]) else __import__("datetime").date.today().isoformat(),
         "content_type": ct, "kind": p["content_type"], "title": p["title"], "year": p.get("year"), "season": sea,

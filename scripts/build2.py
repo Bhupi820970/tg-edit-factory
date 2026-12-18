@@ -54,8 +54,11 @@ def layout_for(mode, aspect=16 / 9, bar=0):
     return {"bw": CW, "bh": bh, "bx": 0, "by": by, "full": False, "bar": bar}
 
 # ---------------- audio / whisper ----------------
+VOX_RAW = set()          # sources whose vocals stem came out muted while the raw track has speech -> use raw audio
+_VOX_MAP = {}            # src -> alternate audio map chosen by the per-block voice check
+
 def pcm(src, start, dur, sr=16000, ch=1, af=None):
-    amap = R.eng_audio_map(src)
+    amap = _VOX_MAP.get(src) or R.eng_audio_map(src)
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(0, start):.3f}", "-i", src, "-t", f"{dur:.3f}", "-map", amap, "-vn"]
     if af: cmd += ["-af", af]
     cmd += ["-ac", str(ch), "-ar", str(sr), "-f", "f32le", "-"]
@@ -86,7 +89,7 @@ _STEM = {}
 def _stem(src, start, dur):
     """htdemucs vocals stem (2, n) @ 44.1 kHz of src[start:start+dur], cached (same clip is used several times)"""
     global _DM
-    key_ = (src, round(float(start), 3), round(float(dur), 3))
+    key_ = (src, round(float(start), 3), round(float(dur), 3), _VOX_MAP.get(src))
     if key_ in _STEM: return _STEM[key_]
     import torch
     from demucs.pretrained import get_model
@@ -105,6 +108,7 @@ def _stem(src, start, dur):
 
 def vocals(src, start, dur):
     """mono 16 kHz vocals stem of src[start:start+dur]; falls back to raw audio (flag in QA) if demucs is unavailable"""
+    if src in VOX_RAW: return pcm(src, start, dur)
     try:
         from scipy.signal import resample_poly
         v = _stem(src, start, dur)
@@ -117,6 +121,9 @@ def vocals(src, start, dur):
 def vocals48(src, start, dur):
     """BiBi Dec 18: dialogue audio for the mix = ONLY the characters' voices (htdemucs vocals stem, the movie's own
     score/SFX removed), stereo 48 kHz. Fallback if demucs fails: speech band-pass of the raw track (flag in QA)."""
+    if src in VOX_RAW:
+        QA["vox_sep"] = "raw_track_fix"
+        return np.array(pcm(src, start, dur, SR, 2, "highpass=f=110,lowpass=f=7500,afftdn=nr=10"), np.float32)
     try:
         from scipy.signal import resample_poly
         v = _stem(src, start, dur)
@@ -456,6 +463,64 @@ def trim_dead_silence(arr, sr=16000, max_sil=1.5, lead_pad=0.35, tail_pad=0.55, 
     tail_sil = dur - last_t
     tail_cut = max(0.0, tail_sil - tail_pad) if tail_sil > max_sil else 0.0
     return round(head_cut, 2), round(tail_cut, 2)
+
+VOX_MUTE_DB = -45.0
+
+def voice_rms_db(arr):
+    """active RMS (dBFS) of 10 ms frames above -60 dB; -99 if nothing audible"""
+    a = np.asarray(arr, np.float32).reshape(-1) if arr is not None else np.zeros(0, np.float32)
+    hop = 160
+    if len(a) < hop: return -99.0
+    fr = a[: len(a) // hop * hop].reshape(-1, hop)
+    e = np.sqrt((fr ** 2).mean(axis=1))
+    e = e[e > 10 ** (-60 / 20)]
+    if not len(e): return -99.0
+    return round(float(20 * np.log10(np.sqrt((e ** 2).mean()) + 1e-9)), 1)
+
+def _alt_audio_maps(src, cur):
+    """other audio tracks of the file, best-ranked first (commentary/description tracks last), excluding the current one"""
+    try:
+        j = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-select_streams", "a", "-of", "json", src],
+                                      capture_output=True, text=True, timeout=60).stdout or "{}")
+        ast = sorted(j.get("streams") or [], key=R._audio_stream_rank, reverse=True)
+        return [f"0:{st['index']}" for st in ast if f"0:{st['index']}" != cur][:3]
+    except Exception:
+        return []
+
+def check_block_voice(k, src, st, d, qb=None):
+    """Per-block dialogue voice loudness auto-check, run right after the clip is matched/trimmed and BEFORE any video
+    rendering, montage cutting or final encode.
+    muted vocals stem (< -45 dB) -> auto-fix: raw selected track if it has speech (demucs over-stripped), else another
+    audio track of the file. Still muted -> fail fast with retryable 'planned dialogue voice muted' (dlg)."""
+    vdb = voice_rms_db(vocals(src, st, d))
+    fixed = None
+    if vdb < VOX_MUTE_DB:
+        raw_db = voice_rms_db(pcm(src, st, d))
+        if raw_db >= VOX_MUTE_DB and src not in VOX_RAW:
+            VOX_RAW.add(src); fixed = "raw_track"
+        else:
+            cur = _VOX_MAP.get(src) or R.eng_audio_map(src)
+            for alt in _alt_audio_maps(src, cur):
+                prev_map, prev_raw = _VOX_MAP.get(src), src in VOX_RAW
+                _VOX_MAP[src] = alt; VOX_RAW.discard(src)
+                if voice_rms_db(vocals(src, st, d)) >= VOX_MUTE_DB:
+                    fixed = "alt_track"; break
+                if voice_rms_db(pcm(src, st, d)) >= VOX_MUTE_DB:
+                    VOX_RAW.add(src); fixed = "alt_track_raw"; break
+                if prev_map is None: _VOX_MAP.pop(src, None)
+                else: _VOX_MAP[src] = prev_map
+                if prev_raw: VOX_RAW.add(src)
+        if fixed:
+            vdb = voice_rms_db(vocals(src, st, d)); log("CHK:vox_fix")
+    ok = vdb >= VOX_MUTE_DB
+    if qb is not None:
+        qb["vox_rms_db"] = vdb
+        if fixed: qb["vox_fix"] = fixed
+    if not ok:
+        log("CHK:vox_mute")
+        note(stage="vox_check", block=(qb or {}).get("order"), vox_rms_db=vdb)
+        raise RuntimeError("planned dialogue voice muted")
+    return vdb, fixed
 
 def check_and_fix_scene_cuts(clips, srcs, infos):
     """Stage auto-check on matched dialogue clips: bounds, intro/credits safe-zone check, dead silence (>1.5s) auto-trim."""
@@ -908,7 +973,10 @@ def build(srcs, song, plan, cat_entry, out_path):
     QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}, "checks": {}})
     audio = plan.get("audio") or {}
     dlg_db = min(-4.0, max(-12.0, float(audio.get("dialogue_db", -12))) + BED_BOOST_DB); mon_db = float(audio.get("montage_db", -3))
-    music_only = plan.get("mode") == "music_only"
+    lang_free = R.is_language_free(plan)          # music_only / language_free / no dialogue lines -> any audio language
+    has_dlg = any(str((s_ or {}).get("dialogue_start_text") or "").strip() for s_ in (plan.get("scenes") or []) if isinstance(s_, dict))
+    music_only = lang_free and not has_dlg         # dialogue-free edit: cut planned scenes + song, no dialogue checks
+    VOX_RAW.clear(); _VOX_MAP.clear()
     effects = set(plan.get("effects") or [])
     mode = "zoom_crop" if plan.get("frame_mode") == "zoom_crop" else "letterbox"
     L = layout_for(mode)
@@ -919,11 +987,12 @@ def build(srcs, song, plan, cat_entry, out_path):
         info, w, h = R.probe(p)
         if not (h >= 700 or w >= 1200): log("Q:low"); raise RuntimeError("low res")
         infos[k] = (info, w, h)
-        if not music_only:
+        if not lang_free:
             audio_tracks[k] = R.verify_english_audio(p, require_english=True, info=info)
         else:
-            audio_tracks[k] = R.verify_english_audio(p, require_english=False, info=info)
-    QA["checks"]["audio"] = {"ok": True, "tracks": audio_tracks}
+            audio_tracks[k] = R.eng_audio_map(p)          # any language is fine: no spoken-language probe
+    QA["checks"]["audio"] = {"ok": True, "language_free": lang_free, "tracks": audio_tracks}
+    if lang_free: log("A:free")
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
     def subs_of(k):
@@ -1048,6 +1117,17 @@ def build(srcs, song, plan, cat_entry, out_path):
                     mj["dup"] = True; ov_fixes += 1; log("D:ovdup")
     clips = [c for c in clips if not c[2].get("dup") and c[2]["en"] - c[2]["st"] >= 0.5]
     sc_chk["overlap_fixes"] = ov_fixes
+    if not lang_free and clips:
+        # BiBi Dec 18: voice loudness is checked HERE, at the clip step, before montage cutting / mixing / 4K encode.
+        vox_rows = []
+        qb_v = {b["order"]: b for b in QA["blocks"]}
+        for k_v, s_v, m_v in clips:
+            vdb_, fix_ = check_block_voice(k_v, srcs[k_v], float(m_v["st"]), float(m_v["en"]) - float(m_v["st"]), qb_v.get(s_v["order"]))
+            vox_rows.append({"block": s_v["order"], "vox_rms_db": vdb_, "fix": fix_})
+        QA["vox_blocks"] = vox_rows
+        QA["audio"]["vox_blocks"] = vox_rows
+        QA["audio"]["vox_dialogue_rms_db"] = round(float(statistics.median([r_["vox_rms_db"] for r_ in vox_rows])), 1)
+        QA["checks"]["voice"] = {"ok": True, "blocks": len(vox_rows), "fixed": sum(1 for r_ in vox_rows if r_["fix"])}
     sc_chk["ok"] = bool(clips or music_only)
     QA["checks"]["scene_cut"] = sc_chk
     qb = {b["order"]: b for b in QA["blocks"]}
@@ -1481,6 +1561,11 @@ def build(srcs, song, plan, cat_entry, out_path):
     QA["audio"] = {"dialogue_rms_db": rms_db(dlg_[dm]), "music_under_dialogue_rms_db": rms_db(mus[dm]),
                    "music_montage_rms_db": rms_db(mus[mm_]) if mm_.any() else None}
     QA["audio"]["dialogue_minus_music_db"] = round(QA["audio"]["dialogue_rms_db"] - QA["audio"]["music_under_dialogue_rms_db"], 1)
+    if QA.get("vox_blocks"):
+        QA["audio"]["vox_blocks"] = QA["vox_blocks"]
+        QA["audio"]["vox_dialogue_rms_db"] = round(float(statistics.median([r_["vox_rms_db"] for r_ in QA["vox_blocks"]])), 1)
+        if not dm.any() and QA["audio"]["dialogue_rms_db"] <= -90.0:     # no caption speech windows -> use the per-block voice level
+            QA["audio"]["dialogue_rms_db"] = QA["audio"]["vox_dialogue_rms_db"]
     mix = dlg_ + mus
     wav = os.path.join(WORK, "mix.f32")
     mix.astype(np.float32).tofile(wav)

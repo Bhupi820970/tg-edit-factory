@@ -37,6 +37,22 @@ def write_report(path="report.enc"):
     pk = public.PublicKey(open(os.path.join(ROOT, "report_pubkey.txt")).read().strip().encode(), encoding.Base64Encoder())
     open(path, "wb").write(base64.b64encode(public.SealedBox(pk).encrypt(json.dumps(REPORT, ensure_ascii=False, default=str).encode())))
 
+def is_language_free(plan):
+    """BiBi Dec 18: edits that need NO particular audio language (Firefly-style music edits): mode music_only, an explicit
+    language_free flag, or a plan with no dialogue lines at all. Accepts raw v2 plans (timeline) and normalized plans (scenes)."""
+    if not isinstance(plan, dict):
+        return False
+    if (plan.get("mode") or "") == "music_only" or plan.get("language_free") is True:
+        return True
+    if isinstance(plan.get("timeline"), list):      # raw v2 plan
+        return not any(isinstance(b, dict) and b.get("type") == "dialogue_clip" and str(b.get("dialogue_start") or "").strip()
+                       for b in plan["timeline"])
+    if isinstance(plan.get("scenes"), list):        # normalized plan
+        return not any(isinstance(s_, dict) and str(s_.get("dialogue_start_text") or "").strip() for s_ in plan["scenes"])
+    return False
+
+any_lang = is_language_free
+
 def norm(s):
     s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z0-9]+", " ", s).strip()

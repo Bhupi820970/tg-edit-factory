@@ -1,7 +1,9 @@
 """Render the daily vertical 4K short. Never crops the movie frame (fit + blurred background)."""
 import os, sys, re, json, math, glob, asyncio, random, subprocess
 sys.path.insert(0, os.path.dirname(__file__))
-from common import log, note, run, norm, load_enc, save_enc, enc_bytes, dec_bytes, write_report, ROOT
+from common import log, note, run, norm, load_enc, save_enc, enc_bytes, dec_bytes, write_report, ROOT, is_language_free
+
+any_lang = is_language_free
 
 W, H, FPS = 1080, 1920, 60          # work canvas; final = 2x
 FG = 0.94                           # movie width share (zoom max 1.06 -> never cut)
@@ -773,13 +775,22 @@ def final_qa_check(out_path, plan, qa_dict=None, info=None):
     except Exception as e:
         note(stage="final_qa", vol_err=type(e).__name__)
     # Dialogue & caption integrity checks for dialogue edits
-    music_only = (plan or {}).get("mode") == "music_only"
+    music_only = is_language_free(plan or {})
     if not music_only and isinstance(qa_dict, dict):
         blocks = qa_dict.get("blocks") or []
         if blocks and not any(b.get("status") != "FAILED" for b in blocks):
             _fail("nodlg")
         if int(qa_dict.get("caption_repeat_count") or 0) > 0:
             _fail("caprep")
+        # Dialogue voice must be audible: per-block source voice level and the mixed dialogue level
+        aud = qa_dict.get("audio") or {}
+        for key_ in ("vox_dialogue_rms_db", "dialogue_rms_db"):
+            v_ = aud.get(key_)
+            if v_ is not None and float(v_) < -45.0:
+                _fail("voxmute")
+        for r_ in aud.get("vox_blocks") or []:
+            if r_.get("vox_rms_db") is not None and float(r_["vox_rms_db"]) < -45.0:
+                _fail("voxmute")
     log("QA:ok")
     note(stage="final_qa", ok=True, dur=round(dur, 2), w=w, h=h)
     return True
@@ -880,7 +891,7 @@ if __name__ == "__main__":
         em = str(e).lower()
         code = ("noeng" if (isinstance(e, NoEnglishAudioError) or "no english audio" in em) else
                 "qa" if (isinstance(e, FinalQAFailError) or "final qa failed" in em) else
-                "dlg" if ("planned dialogue not found" in em or "no block verified" in em) else
+                "dlg" if ("planned dialogue not found" in em or "no block verified" in em or "planned dialogue voice muted" in em) else
                 "lowres" if "low res" in em else "song" if "song not found" in em else "render")
         try: open("fail_code.txt", "w").write(code)        # local only: plan_queue turns it into a private note
         except OSError: pass

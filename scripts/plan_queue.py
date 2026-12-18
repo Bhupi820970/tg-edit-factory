@@ -182,9 +182,16 @@ WHY_MSG = {"nomedia": "teeno bots pe file nahi mili (ya English audio wali file 
 
 MAX_FILE_RETRIES = 2   # on noeng/dlg/lowres, skip the bad file and try up to 2 alternate files/bots
 
+def _lang_free(plan):
+    try:
+        from common import is_language_free
+        return is_language_free(plan)
+    except Exception:
+        return (plan or {}).get("mode") == "music_only"
+
 def tell_fail(plan, why):
     """Private note to the owner's own Saved Messages (never in public logs)."""
-    if why == "nomedia" and (plan.get("mode") == "music_only"): why = "nomedia_any"
+    if why == "nomedia" and _lang_free(plan): why = "nomedia_any"
     t = plan.get("title") or "Edit"
     eps = plan.get("episodes") or []
     if eps: t += f" S{int(plan.get('season') or 1):02d}E{int(eps[0]):02d}"
