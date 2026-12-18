@@ -122,7 +122,7 @@ def _stem(src, start, dur):
         o = apply_model(_DM, torch.from_numpy(np.ascontiguousarray(a.T))[None], split=True, overlap=0.1, device="cpu", num_workers=0, progress=False)
     v = o[0, _DM.sources.index("vocals")].numpy().astype(np.float32)
     QA["demucs"] = QA.get("demucs", 0) + 1
-    while len(_STEM) >= 6: _STEM.pop(next(iter(_STEM)))
+    while len(_STEM) >= 48: _STEM.pop(next(iter(_STEM)))
     _STEM[key_] = v
     return v
 
@@ -723,12 +723,8 @@ def align_heard(caption, ws, dur, cues=None, max_gap=1.5):
     known = [i for i, x in enumerate(t) if x]
     if not known: return [], len(a)
     # few matches: keep all subtitle words, move the subtitle cue times by the offset of the matched words
-    if len(known) / len(a) < 0.5 and cues and len(cues) == len(a):
-        offs = [t[i][0] - float(cues[i][0]) for i in known]
-        off = statistics.median(offs)
-        out = [(max(0.0, float(ca) + off), min(dur, max(float(cb) + off, float(ca) + off + 0.1)), w)
-               for ca, cb, w in cues if -0.05 <= float(ca) + off < dur - 0.05]
-        return out, len(a) - len(known)
+    # BiBi Dec 18: when fewer than half of the subtitle words match words heard in the clip,
+    # do not use the subtitle file's cue times. Return nothing so the caller captions the heard words.
     if len(known) / len(a) < 0.5:
         return [], len(a) - len(known)
     for i in range(len(a)):
@@ -1280,6 +1276,9 @@ def build(srcs, song, plan, cat_entry, out_path):
             _co(k).setdefault("clips", {})[bk] = {"st": round(float(m["st"]), 2), "en": round(float(m["en"]), 2),
                                                   "start": s["dialogue_start_text"][:200], "end": (s.get("dialogue_end_text") or "")[:200],
                                                   "method": str(m.get("method"))}
+        # BiBi Dec 18: remember the clip start that the matched words in m["ws"] are measured from,
+        # because later trims can move m["st"].
+        m.setdefault("ws_st", float(m["st"]))
         clips.append((k, s, m, q))
     log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
     n_req = len(plan["scenes"]); QA["preflight"] = {"requested": n_req, "resolved": len(clips),
@@ -1493,13 +1492,67 @@ def build(srcs, song, plan, cat_entry, out_path):
                 # at the time they are heard, so the speaking moment still has its subtitle
                 caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if -0.05 <= a < d - 0.05]
                 n_interp = 0; tsrc = "whisper_words"; log("CAP:heard")
-            if not caps and cue_caps and not ws_clip:
-                caps = list(cue_caps); n_interp = 0; tsrc = "subtitle_cues"; log("CAP:sub")
-            if tsrc != "subtitle_cues":
-                caps = speech_only(caps, ws_clip)
-                try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
-                except Exception as e: note(stage="snap", err=type(e).__name__)
-                caps = resync(srcs[k], m["st"], d, caps)
+            # BiBi Dec 18: never place captions at the subtitle file's own cue times. If the first
+            # speech-recognition pass heard no words, listen again without the voice-activity filter,
+            # and then on the raw audio track. Only words actually heard in this clip can time captions.
+            if not ws_clip:
+                try:
+                    retry_ = src_words(srcs[k], m["st"], d, vad=False)
+                except Exception as e:
+                    retry_ = []; note(stage="cap_retry", err=type(e).__name__)
+                if not retry_:
+                    try:
+                        retry_ = words_of(pcm(srcs[k], m["st"], d), "small.en", False)
+                    except Exception as e:
+                        retry_ = []; note(stage="cap_retry_raw", err=type(e).__name__)
+                if retry_ and cap_txt:
+                    _want = [norm(w).replace(" ", "") for w in cap_txt if norm(w)]
+                    _got = [str(w[2]) for w in retry_]
+                    _sm = difflib.SequenceMatcher(None, _want, _got, autojunk=False)
+                    _hit = sum(b_.size for b_ in _sm.get_matching_blocks()) / max(1, len(_want))
+                    if _hit < 0.5:
+                        retry_ = []     # words heard on the retry do not match this dialogue: do not caption them
+                if retry_:
+                    ws_clip = retry_
+                    log("CAP:retry")
+                    if cap_txt:
+                        caps, n_interp = align_heard(cap_txt, ws_clip, d, cues=None)
+                        tsrc = "vocals"
+                    if not caps:
+                        caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if -0.05 <= a < d - 0.05]
+                        n_interp = 0; tsrc = "whisper_words"; log("CAP:heard")
+            if not caps:
+                # BiBi Dec 18: the caption pass heard nothing, so use the words that speech recognition heard
+                # in this same clip while the dialogue was being matched. Those times come from the clip's audio,
+                # never from the subtitle file's cue times.
+                _wsh = float(m.get("ws_st", m.get("cue_st", m["st"]))) - float(m["st"])
+                mw_ = []
+                for a_, b_, w_ in (m.get("ws") or []):
+                    a2_, b2_ = float(a_) + _wsh, float(b_) + _wsh
+                    if -0.05 <= a2_ < d - 0.05:
+                        mw_.append((max(0.0, a2_), min(d, max(b2_, a2_ + 0.05)), w_))
+                if mw_ and cap_txt:
+                    _want = [norm(w).replace(" ", "") for w in cap_txt if norm(w)]
+                    _got = [str(w[2]) for w in mw_]
+                    _sm = difflib.SequenceMatcher(None, _want, _got, autojunk=False)
+                    _hit = sum(b_.size for b_ in _sm.get_matching_blocks()) / max(1, len(_want))
+                    if _hit >= 0.5:
+                        caps, n_interp = align_heard(cap_txt, mw_, d, cues=None)
+                if not caps and mw_:
+                    caps = [(a_, b_, getattr(w_, "raw", "") or str(w_)) for a_, b_, w_ in mw_]
+                    n_interp = 0
+                if caps:
+                    ws_clip = mw_
+                    tsrc = "matched_audio"
+                    log("CAP:matched")
+            if not caps:
+                # no word was heard in this clip by any audio pass: show no caption here rather than a subtitle-file time
+                log("CAP:noheard")
+                QA.setdefault("caption_missing", []).append(s["order"])
+            caps = speech_only(caps, ws_clip)
+            try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
+            except Exception as e: note(stage="snap", err=type(e).__name__)
+            caps = resync(srcs[k], m["st"], d, caps)
             caps = dedupe_consecutive_caps(caps)
             caps = mono(caps, d)
             qb[s["order"]]["caption_timing"] = tsrc

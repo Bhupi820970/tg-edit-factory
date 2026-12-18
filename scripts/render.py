@@ -782,6 +782,8 @@ def final_qa_check(out_path, plan, qa_dict=None, info=None):
             _fail("nodlg")
         if int(qa_dict.get("caption_repeat_count") or 0) > 0:
             _fail("caprep")
+        if qa_dict.get("caption_missing"):
+            _fail("capmissing")
         # Dialogue voice must be audible: per-block source voice level and the mixed dialogue level
         aud = qa_dict.get("audio") or {}
         for key_ in ("vox_dialogue_rms_db", "dialogue_rms_db"):
