@@ -135,17 +135,26 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, 
         for q in (0.0, 0.5, 1.0): all_faces += faces_at(a0 + (e - a0) * q) or []
     fixed_tw = max([text_w(" ".join(w[0] for w in c), fs) for c in ch] or [tw_default := 100])
     fixed_x, fixed_y, fixed_ov = place(all_faces, bx, p0, p1, bw, min(fixed_tw, bw - 2 * 60), th)
+    safe_max_w = max(120, bw - 2 * 60)
+    clipped_fixes = 0
     for n, c in enumerate(ch):
         a0 = c[0][1]; e = c[-1][2] + 0.15
         if n + 1 < len(ch): e = min(e, ch[n + 1][0][1] - 0.02)
         e = max(e, a0 + 0.1, c[-1][1] + 0.12)       # last word of a chunk always gets a visible slot
-        txt = " ".join(w[0] for w in c); tw = text_w(txt, fs)
-        faces = []
-        for q in (0.0, 0.5, 1.0): faces += faces_at(a0 + (e - a0) * q) or []
+        txt = " ".join(w[0] for w in c)
+        fs_c = fs
+        tw = text_w(txt, fs_c)
+        # Auto-check: never clip off-screen horizontally (e.g. single very long word)
+        while tw > safe_max_w and fs_c > 40:
+            fs_c = max(40, int(fs_c * 0.9))
+            tw = text_w(txt, fs_c)
+            clipped_fixes += 1
         x, y, ov = fixed_x, fixed_y, fixed_ov
+        in_x = bool((bx + 20) <= (x - tw / 2) and (x + tw / 2) <= (bx + bw - 20))
+        in_y = bool(p0 <= y - th / 2 and y + th / 2 <= p1)
         cols = colours(c, hl, pi)
         rows.append({"t0": round(a0, 2), "t1": round(e, 2), "x": round(x), "y": round(y), "w": round(tw), "face_ov": round(ov),
-                     "in_pic": bool(p0 <= y - th / 2 and y + th / 2 <= p1), "kw": sum(1 for k in cols if k != "#FFFFFF")})
+                     "in_pic": bool(in_x and in_y), "kw": sum(1 for k in cols if k != "#FFFFFF")})
         for k in range(len(c)):
             a = c[k][1]; b = c[k + 1][1] if k + 1 < len(c) else e
             if b <= a: continue
@@ -156,7 +165,7 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, 
                 pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}" if j == k else ""
                 parts.append(pop + "{\\alpha&H00&\\1c" + ass_c(col) + "\\3c" + ass_c(col if col != "#FFFFFF" else "#202020") + "}" + t + "{\\fscx100\\fscy100}")
             body = " ".join(parts)
-            pos = f"{{\\an5\\pos({x:.0f},{y:.0f})\\fn{FONT_NAME}\\b1\\fs{fs}\\q2}}"
+            pos = f"{{\\an5\\pos({x:.0f},{y:.0f})\\fn{FONT_NAME}\\b1\\fs{fs_c}\\q2}}"
             sty = "Box" if fx == "cinematic_box" else "Txt"
             for li, txt_ in enumerate(_layers(fx, body, pos, W / 2160.0)):
                 ev.append(f"Dialogue: {li + 1},{ts(a)},{ts(b)},{sty},,0,0,0,,{txt_}")
@@ -167,7 +176,26 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, 
             f"Style: Box,{FONT_NAME},{fs},&H00F2F2F2,&H00F2F2F2,&H58000000,&H58000000,1,0,0,0,100,100,2,0,3,18,0,5,40,40,0,1\n\n"
             "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     open(path, "w").write(head + "\n".join(ev) + "\n")
-    return {"font_px": fs, "pic_rows": [p0, p1], "chunks": rows}
+    layout_qa = check_caption_layout(rows, box, (p0, p1), W, H, clipped_fixes=clipped_fixes)
+    return {"font_px": fs, "pic_rows": [p0, p1], "chunks": rows, "layout_qa": layout_qa}
+
+def check_caption_layout(rows, box, pic_bounds, W=2160, H=3840, clipped_fixes=0):
+    """Auto-check caption layout: fixed (x,y) without up-down jumping, and all chunks inside safe bounds."""
+    bx, by, bw, bh = box
+    p0, p1 = pic_bounds
+    xs = {r["x"] for r in rows}
+    ys = {r["y"] for r in rows}
+    jumping = len(xs) > 1 or len(ys) > 1
+    out_of_bounds = sum(1 for r in rows if not r.get("in_pic", True) or r["x"] - r["w"] / 2 < max(0, bx) or r["x"] + r["w"] / 2 > min(W, bx + bw))
+    fixed_pos = [rows[0]["x"], rows[0]["y"]] if rows else None
+    return {
+        "ok": (not jumping) and (out_of_bounds == 0),
+        "fixed_pos": fixed_pos,
+        "jumping": jumping,
+        "out_of_bounds": out_of_bounds,
+        "clipped_fixes": clipped_fixes,
+        "n_chunks": len(rows),
+    }
 
 def pic_rows(video, h):
     """rows of the box video that really hold picture (graded bars are flat, not pure black)."""

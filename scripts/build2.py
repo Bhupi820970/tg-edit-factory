@@ -387,7 +387,7 @@ def speech_only(caps, ws, tol=0.3):
     return caps[i0:i1 + 1]        # only leading/trailing leftovers outside speech go; interior words always stay
 
 def drop_repeated_phrases(words):
-    """BiBi Dec 18: a caption phrase that comes again right after itself is shown only once.
+    """BiBi Dec 18: a caption phrase that comes again right after itself is shown only once (even 3x+ repeats).
     Only runs of 3 or more words are checked, so short natural repeats such as "no, no" stay."""
     keys = [norm(str(w.get("word", ""))) for w in words]
     out, i, n = [], 0, len(words)
@@ -397,14 +397,94 @@ def drop_repeated_phrases(words):
             a = keys[i:i + size]; b = keys[i + size:i + 2 * size]
             if a == b and all(a) and words[i + size]["t0"] - words[i + size - 1]["t1"] < 3.0:
                 drop = size; break
-        out.append(words[i])
         if drop:
-            out.extend(words[i + 1:i + drop])
-            i += 2 * drop
-            log("CAP:rep")
+            out.extend(words[i:i + drop])
+            # Skip all consecutive duplicate copies of this exact phrase
+            j = i + drop
+            while j + drop <= n and keys[j:j + drop] == keys[i:i + drop] and words[j]["t0"] - words[j - 1]["t1"] < 3.0:
+                j += drop
+                log("CAP:rep")
+            i = j
         else:
+            out.append(words[i])
             i += 1
     return out
+
+def count_repeated_phrases(words):
+    """Return number of immediate repeated phrase runs (3+ words within 3.0 s) remaining in words."""
+    keys = [norm(str(w.get("word", ""))) for w in words]
+    cnt, i, n = 0, 0, len(words)
+    while i < n:
+        hit = 0
+        for size in range(min(12, (n - i) // 2), 2, -1):
+            a = keys[i:i + size]; b = keys[i + size:i + 2 * size]
+            if a == b and all(a) and words[i + size]["t0"] - words[i + size - 1]["t1"] < 3.0:
+                hit = size; break
+        if hit:
+            cnt += 1; i += 2 * hit
+        else:
+            i += 1
+    return cnt
+
+def dedupe_consecutive_caps(caps):
+    """Remove consecutive identical (word, near-identical time) cues before building final caption words."""
+    out = []
+    for a, b, w in caps:
+        if out and norm(str(w)) and norm(str(w)) == norm(str(out[-1][2])) and abs(float(a) - float(out[-1][0])) < 0.15:
+            continue
+        out.append((a, b, w))
+    return out
+
+def trim_dead_silence(arr, sr=16000, max_sil=1.5, lead_pad=0.35, tail_pad=0.55, thresh_db=-40.0):
+    """Return (trim_head_sec, trim_tail_sec) if leading/trailing silence exceeds max_sil seconds."""
+    if arr is None or len(arr) < int(sr * 0.5):
+        return 0.0, 0.0
+    hop = max(1, int(sr * 0.05))   # 50 ms frames
+    n_fr = len(arr) // hop
+    if n_fr < 4:
+        return 0.0, 0.0
+    frames = arr[: n_fr * hop].reshape(n_fr, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    thr = 10.0 ** (thresh_db / 20.0)
+    act = np.where(rms >= thr)[0]
+    if len(act) == 0:
+        return 0.0, 0.0
+    dur = len(arr) / float(sr)
+    first_t = float(act[0]) * 0.05
+    last_t = float(act[-1] + 1) * 0.05
+    head_cut = max(0.0, first_t - lead_pad) if first_t > max_sil else 0.0
+    tail_sil = dur - last_t
+    tail_cut = max(0.0, tail_sil - tail_pad) if tail_sil > max_sil else 0.0
+    return round(head_cut, 2), round(tail_cut, 2)
+
+def check_and_fix_scene_cuts(clips, srcs, infos):
+    """Stage auto-check on matched dialogue clips: bounds, intro/credits safe-zone check, dead silence (>1.5s) auto-trim."""
+    report = {"checked": len(clips), "head_trims": 0, "tail_trims": 0, "safe_zone_warns": 0, "bound_fixes": 0}
+    for k, s, m in clips:
+        info_k = infos.get(k, (None,))[0] or {}
+        src_dur = float((info_k.get("format") or {}).get("duration") or 0.0)
+        st = float(m["st"]); en = float(m["en"])
+        if st < 0.0:
+            st = 0.0; report["bound_fixes"] += 1
+        if src_dur > 0.0 and en > src_dur:
+            en = src_dur; report["bound_fixes"] += 1
+        if src_dur >= 600.0 and (st < 10.0 or en > src_dur - 15.0):
+            report["safe_zone_warns"] += 1
+            log("CHK:safezone")
+        d = en - st
+        if d >= 2.5:
+            try:
+                v = vocals(srcs[k], st, d)
+                hc, tc = trim_dead_silence(v, sr=16000)
+                if hc > 0.0 and (en - (st + hc)) >= 0.8:
+                    st += hc; report["head_trims"] += 1; log("CHK:trim_head")
+                if tc > 0.0 and ((en - tc) - st) >= 0.8:
+                    en -= tc; report["tail_trims"] += 1; log("CHK:trim_tail")
+            except Exception as e:
+                note(stage="scene_cut_chk", err=type(e).__name__)
+        m["st"] = round(st, 3)
+        m["en"] = round(max(st + 0.5, en), 3)
+    return report
 
 def mono(caps, dur):
     """chronological, strictly increasing word starts (snap/resync can reorder) so no word ever gets a 0-length slot"""
@@ -510,6 +590,37 @@ def sync_check(src, st, d, caps):
         return (round(statistics.median(d)), len(d)) if d else (None, 0)
     except Exception as e:
         note(stage="sync", err=type(e).__name__); return (None, 0)
+
+def realign_if_drift(src, st, d, caps, max_drift_ms=250):
+    """Auto-check & fix lip-sync drift: if median |caption - spoken| > 250 ms, snap/shift cleanly to spoken onsets."""
+    med, nm = sync_check(src, st, d, caps)
+    if med is None or med <= max_drift_ms or nm < 3:
+        return caps, med, nm, False
+    try:
+        pre = min(1.5, st)
+        ws = [(a - pre, b - pre, w) for a, b, w in words_of(vocals(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
+        a = [norm(w) for _, _, w in caps]; b = [w[2] for w in ws]
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        signed = []
+        for blk in sm.get_matching_blocks():
+            for q in range(blk.size):
+                signed.append(ws[blk.b + q][0] - caps[blk.a + q][0])
+        if len(signed) >= 3:
+            shift = statistics.median(signed)
+            shifted = [(max(0.0, ca + shift), min(d, max(ca + shift + 0.12, cb + shift)), cw) for ca, cb, cw in caps]
+            shifted = mono(shifted, d)
+            try:
+                shifted = snap_onsets(shifted, vocals(src, st, d))
+                shifted = mono(shifted, d)
+            except Exception:
+                pass
+            med2, nm2 = sync_check(src, st, d, shifted)
+            if med2 is not None and med2 < med:
+                log("CHK:sync_fix")
+                return shifted, med2, nm2, True
+    except Exception as e:
+        note(stage="sync_fix", err=type(e).__name__)
+    return caps, med, nm, False
 
 # ---------------- faces / shots / windows ----------------
 _FD = None
@@ -794,7 +905,7 @@ def _join_fx(meta, out):
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out])
 
 def build(srcs, song, plan, cat_entry, out_path):
-    QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}})
+    QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}, "checks": {}})
     audio = plan.get("audio") or {}
     dlg_db = min(-4.0, max(-12.0, float(audio.get("dialogue_db", -12))) + BED_BOOST_DB); mon_db = float(audio.get("montage_db", -3))
     music_only = plan.get("mode") == "music_only"
@@ -803,10 +914,16 @@ def build(srcs, song, plan, cat_entry, out_path):
     L = layout_for(mode)
     QA["layout"] = {"mode": "fullscreen" if mode == "zoom_crop" else "landscape"}
     infos, subs = {}, {}
+    audio_tracks = {}
     for k, p in srcs.items():
         info, w, h = R.probe(p)
         if not (h >= 700 or w >= 1200): log("Q:low"); raise RuntimeError("low res")
         infos[k] = (info, w, h)
+        if not music_only:
+            audio_tracks[k] = R.verify_english_audio(p, require_english=True, info=info)
+        else:
+            audio_tracks[k] = R.verify_english_audio(p, require_english=False, info=info)
+    QA["checks"]["audio"] = {"ok": True, "tracks": audio_tracks}
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
     def subs_of(k):
@@ -814,9 +931,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             cs = (CACHE_IN.get(k) or {}).get("subs") or []
             emb = []
             if not str(srcs[k]).startswith("http"):
-                tc = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
-                emb = [st_ for st_ in infos[k][0]["streams"] if st_["codec_type"] == "subtitle" and st_.get("codec_name") in tc
-                       and (st_.get("tags", {}).get("language", "") in ("eng", "en", "english", "", "und"))]
+                emb = R.rank_sub_streams(infos[k][0]["streams"])
             # BiBi Dec 18: Endgame reused cached subtitles (VC:subs). Subtitles inside the file itself come first.
             if emb:
                 subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
@@ -916,6 +1031,8 @@ def build(srcs, song, plan, cat_entry, out_path):
                     m["en"] = float(m["st"]) + e_ + hold; _q["tail_trim"] = round(d0 - (e_ + hold), 2); log("H:trim")
         except Exception as e: note(stage="holdtrim", err=type(e).__name__)
     clips = [(k, s, m) for k, s, m, _q in clips]
+    sc_chk = check_and_fix_scene_cuts(clips, srcs, infos)
+    ov_fixes = 0
     # BiBi Dec 18: two dialogue blocks must not play the same part of the source twice.
     # If a later block overlaps an earlier one, cut the overlap off so the same lines are not heard again.
     for j in range(1, len(clips)):
@@ -924,12 +1041,15 @@ def build(srcs, song, plan, cat_entry, out_path):
             if ki != kj: continue
             if mj["st"] < mi["en"] and mj["en"] > mi["st"]:
                 if mj["st"] >= mi["st"] and mj["en"] > mi["en"]:
-                    mj["st"] = mi["en"]; log("D:ovcut")
+                    mj["st"] = mi["en"]; ov_fixes += 1; log("D:ovcut")
                 elif mj["en"] <= mi["en"] and mj["st"] < mi["st"]:
-                    mj["en"] = mi["st"]; log("D:ovcut")
+                    mj["en"] = mi["st"]; ov_fixes += 1; log("D:ovcut")
                 elif mi["st"] <= mj["st"] and mj["en"] <= mi["en"]:
-                    mj["dup"] = True; log("D:ovdup")
+                    mj["dup"] = True; ov_fixes += 1; log("D:ovdup")
     clips = [c for c in clips if not c[2].get("dup") and c[2]["en"] - c[2]["st"] >= 0.5]
+    sc_chk["overlap_fixes"] = ov_fixes
+    sc_chk["ok"] = bool(clips or music_only)
+    QA["checks"]["scene_cut"] = sc_chk
     qb = {b["order"]: b for b in QA["blocks"]}
     log(f"M:{len(clips)}")
     if not clips and not music_only: raise RuntimeError("no block verified")
@@ -1090,10 +1210,11 @@ def build(srcs, song, plan, cat_entry, out_path):
                 try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
                 except Exception as e: note(stage="snap", err=type(e).__name__)
                 caps = resync(srcs[k], m["st"], d, caps)
+            caps = dedupe_consecutive_caps(caps)
             caps = mono(caps, d)
             qb[s["order"]]["caption_timing"] = tsrc
-            med, nm = sync_check(srcs[k], m["st"], d, caps)
-            QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc})
+            caps, med, nm, sync_fixed = realign_if_drift(srcs[k], m["st"], d, caps)
+            QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc, "fixed": sync_fixed})
             # tighten dead gaps (> GAP_MAX s) between two lines: the clip is cut into speech runs played back to back
             runs_, cur_ = [], None
             for a, b, _w in sorted(caps):
@@ -1372,6 +1493,9 @@ def build(srcs, song, plan, cat_entry, out_path):
     def faces_at(tt):
         best = min(faces_tl, key=lambda z: abs(z[0] - tt), default=(0, []))
         return best[1] if abs(best[0] - tt) < 0.5 else []
+    words = drop_repeated_phrases(words)
+    QA["caption_repeat_count"] = count_repeated_phrases(words)
+    QA["checks"]["lipsync"] = {"blocks": len(QA["sync"]), "fixed": sum(1 for x in QA["sync"] if x.get("fixed"))}
     if (plan.get("caption") or {}).get("style", "serif_keyword_glow") == "serif_keyword_glow" and not L["full"]:
         try:
             import kw_caps as KW
@@ -1382,8 +1506,8 @@ def build(srcs, song, plan, cat_entry, out_path):
                   for i, w in enumerate(cap_.get("highlight_words") or [])}
             def faces_px(tt):
                 return [(f[0] * 2, f[1] * 2, f[2] * 2, f[3] * 2) for f in faces_at(tt)]
-            words = drop_repeated_phrases(words)
             QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr, faces_px, hl, CW, CH, fx=cap_.get("fx") or os.environ.get("CAPTION_FX") or "minimal_pro")
+            QA["checks"]["captions"] = (QA["captions"] or {}).get("layout_qa") or {"ok": True}
             sky = True; log("CAP:kw")
         except Exception as e:
             note(stage="kwcaps", err=f"{type(e).__name__}: {str(e)[:300]}")

@@ -174,9 +174,13 @@ LAST_E = ""
 # BiBi Dec 18: a failed job is skipped, he gets a short Hinglish note in Saved Messages, and the batch goes on.
 WHY_MSG = {"nomedia": "teeno bots pe file nahi mili (ya English audio wali file nahi mili)",
            "nomedia_any": "teeno bots pe file nahi mili",
+           "noeng": "file mein asli English audio nahi mila (sirf Hindi/Japanese tha)",
+           "qa": "final video auto-check pass nahi kar paya, isliye galat video upload nahi kiya",
            "fetch": "file laate waqt error aaya", "dlg": "dialogue match nahi hua, isliye galat scene upload nahi kiya",
            "lowres": "file ki quality kam thi", "song": "song Music_Vault mein nahi mila",
            "render": "edit banate waqt error aaya", "auth": "Telegram login issue", "cap": "aaj ki bot search limit khatam"}
+
+MAX_FILE_RETRIES = 2   # on noeng/dlg/lowres, skip the bad file and try up to 2 alternate files/bots
 
 def tell_fail(plan, why):
     """Private note to the owner's own Saved Messages (never in public logs)."""
@@ -188,34 +192,77 @@ def tell_fail(plan, why):
     subprocess.run([sys.executable, os.path.join(ROOT, "scripts/notify.py"), msg], cwd=ROOT)
 
 def cleanup():
-    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png", "fail_code.txt", "fail_src_ids.json"], cwd=ROOT)
+    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png", "fail_code.txt", "fail_src_ids.json", "last_pick.json"], cwd=ROOT)
+
+def _blacklist_vault_ids(key, bad_ids):
+    if not bad_ids: return
+    try:
+        from common import load_enc, save_enc
+        st = load_enc("data/state.enc", {})
+        cur = set(st.get(key) or [])
+        cur.update(int(x) for x in bad_ids)
+        st[key] = sorted(cur)[-500:]
+        save_enc("data/state.enc", st)
+    except Exception:
+        pass
 
 def process(plan, fid, n, state_marks=True):
-    """fetch -> render for one validated plan. returns (ok, reason, auth_failed, cap_hit)."""
-    cleanup()
-    json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
+    """fetch -> render for one validated plan, with automatic alternate-file retry on noeng/dlg/lowres.
+    returns (ok, reason, auth_failed, cap_hit)."""
     global LAST_E
-    LAST_E = ""
-    rc, auth, cap = step("userbot/fetch.py", {"INLINE_RENDER": "1"}, n)
-    if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
-        cleanup(); return False, ("auth" if auth else "cap" if cap else "nomedia" if LAST_E == "nomedia" else "fetch"), auth, cap
-    blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
-    rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
-    fc = os.path.join(ROOT, "fail_code.txt")
-    code = open(fc).read().strip() if (rc != 0 and os.path.exists(fc)) else ""
-    if code == "lowres":
+    skip_vault_ids = set()
+    skip_pick_hashes = set()
+    last_code = "render"
+    for try_idx in range(MAX_FILE_RETRIES + 1):
+        cleanup()
+        json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
+        LAST_E = ""
+        fetch_env = {"INLINE_RENDER": "1"}
+        if skip_vault_ids:
+            fetch_env["SKIP_VAULT_IDS"] = ",".join(str(x) for x in sorted(skip_vault_ids))
+        if skip_pick_hashes:
+            fetch_env["SKIP_PICK_HASHES"] = ",".join(sorted(skip_pick_hashes))
+        rc, auth, cap = step("userbot/fetch.py", fetch_env, n)
+        if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
+            cleanup()
+            if try_idx > 0 and LAST_E == "nomedia" and last_code in WHY_MSG:
+                return False, last_code, auth, cap
+            return False, ("auth" if auth else "cap" if cap else "nomedia" if LAST_E == "nomedia" else "fetch"), auth, cap
+        blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
+        rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
+        if rc == 0:
+            cleanup()
+            return True, "", auth, False
+        fc = os.path.join(ROOT, "fail_code.txt")
+        code = open(fc).read().strip() if os.path.exists(fc) else ""
+        last_code = code if code in WHY_MSG else "render"
+        bad_ids = []
         try:
-            from common import load_enc, save_enc
-            bad_ids = json.load(open(os.path.join(ROOT, "fail_src_ids.json")))
-            st = load_enc("data/state.enc", {})
-            cur = set(st.get("vault_lowres") or [])
-            cur.update(int(x) for x in bad_ids)
-            st["vault_lowres"] = sorted(cur)[-500:]
-            save_enc("data/state.enc", st)
+            fids_p = os.path.join(ROOT, "fail_src_ids.json")
+            if os.path.exists(fids_p):
+                bad_ids = [int(x) for x in json.load(open(fids_p))]
         except Exception:
-            pass
+            bad_ids = []
+        if code == "lowres":
+            _blacklist_vault_ids("vault_lowres", bad_ids)
+        elif code == "noeng":
+            _blacklist_vault_ids("vault_noeng", bad_ids)
+        # On file-specific failure (noeng/dlg/lowres), skip this file and retry with the next candidate/bot
+        if not auth and code in ("noeng", "dlg", "lowres") and try_idx < MAX_FILE_RETRIES:
+            skip_vault_ids.update(bad_ids)
+            try:
+                lp = os.path.join(ROOT, "last_pick.json")
+                if os.path.exists(lp):
+                    ph = json.load(open(lp)).get("pick_hash")
+                    if ph: skip_pick_hashes.add(str(ph))
+            except Exception:
+                pass
+            log(f"Q:retry:{code}:{try_idx + 1}")
+            continue
+        cleanup()
+        return False, ("auth" if auth else last_code), auth, False
     cleanup()
-    return rc == 0, ("auth" if auth else code if code in WHY_MSG else "render"), auth, False
+    return False, last_code, False, False
 
 def run():
     from common import load_enc, save_enc, note, write_report, dec_bytes

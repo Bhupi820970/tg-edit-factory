@@ -1,5 +1,5 @@
 """Get the plan's media into Raw_Media_Vault (vault first, else AUTO FILTER BOT), then dispatch render."""
-import os, sys, re, json, time, random, asyncio, datetime
+import os, sys, re, json, time, random, asyncio, datetime, hashlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 from common import log, note, load_enc, save_enc, enc_bytes, write_report, norm, nap, flood, tg_client, channels, gh_dispatch
 from telethon import types, functions
@@ -186,6 +186,38 @@ def _is_hindi_only(text):
     return bool(HINDI_ONLY.search(t)) and not bool(ENG_TAG.search(t))
 
 NAV_BTN = re.compile(r"^(?:next|back|prev|previous|pages?\b|send\s*all|language|quality|season|episode|year|close|cancel|help|home|backup|join|updates|how\s*to)", re.I)
+PREV_BTN = re.compile(r"(?:\bprev(?:ious)?\b|\bback\b|«|⬅|◀|⏮)", re.I)
+NEXT_BTN = re.compile(r"(?:\bnext\b|»|›|➡️|➡|▶|⏭|\bpage\s*[2-9]\b|\b1\s*/\s*[2-9]\d*\b)", re.I)
+
+def _pick_hash(line):
+    return hashlib.sha1((line or "").encode("utf-8", "ignore")).hexdigest()[:12]
+
+def _skip_vault_ids():
+    raw = os.environ.get("SKIP_VAULT_IDS", "").strip()
+    out = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            out.add(int(part))
+    return out
+
+def _skip_pick_hashes():
+    raw = os.environ.get("SKIP_PICK_HASHES", "").strip()
+    return {p.strip() for p in raw.split(",") if p.strip()}
+
+def find_next_button(buttons):
+    """Locate a 'Next' pagination button in inline keyboard rows; ignores Prev/Back/«."""
+    for ri, row in enumerate(buttons or []):
+        for ci, bt in enumerate(row or []):
+            txt = (getattr(bt, "text", "") or "").strip()
+            if not txt or PREV_BTN.search(txt):
+                continue
+            if NEXT_BTN.search(txt):
+                # Avoid plain non-clickable page indicator like "1/5" unless it has a forward cue or callback data
+                if re.fullmatch(r"\d+\s*/\s*\d+", txt) and not getattr(bt, "data", None):
+                    continue
+                return (ri, ci)
+    return None
 
 def _result_links(m):
     """Extract (line, action) pairs from start= TextUrl/URL buttons OR Kakashi-style inline callback file buttons."""
@@ -240,6 +272,7 @@ async def from_vault(c, vault, plan, ep, state):
     # Only files proven to have no English audio and no English subtitles (vault_noeng) are skipped.
     bad = set() if al else set(state.get("vault_noeng") or [])
     bad |= set(state.get("vault_lowres") or [])   # files render already rejected as low resolution
+    bad |= _skip_vault_ids()                      # per-job failed files being retried
     second = None
     anyl = set(state.get("vault_anylang_ids") or [])   # fetched for music_only, language never checked
     async for m in c.iter_messages(vault, limit=None):
@@ -298,14 +331,70 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     if reply is None:
         log("B:notfound" if not_found_at else "B:noreply")
         return None
+    skip_hashes = _skip_pick_hashes()
+    pool, cands, fallback, links, rej = _parse_candidates(reply, plan, ep, loose, skip_hashes=skip_hashes)
+    pages_checked = 1
+    # Paginate up to 3 pages total (page 1 + up to 2 Next clicks) when page 1 has no valid 1080p English candidate
+    cur_reply = reply
+    while not pool and pages_checked < 3 and getattr(cur_reply, "buttons", None):
+        nxt = find_next_button(cur_reply.buttons)
+        if not nxt:
+            break
+        ri, ci = nxt
+        prev_txt = cur_reply.message or ""
+        prev_links = [x[0] for x in links]
+        last_p = await c.get_messages(bot, limit=1)
+        base_p = max(cur_reply.id, last_p[0].id if last_p else 0)
+        await asyncio.sleep(random.uniform(3, 6))
+        try:
+            await flood(lambda: cur_reply.click(ri, ci))
+            pages_checked += 1
+            log(f"B:page{pages_checked}")
+        except Exception:
+            log("B:pagex")
+            break
+        # Wait briefly for either the message to edit in place or a new result message to arrive
+        new_reply = None
+        wait_end = time.time() + 14
+        while time.time() < wait_end and new_reply is None:
+            await asyncio.sleep(2)
+            try:
+                edited = await c.get_messages(bot, ids=cur_reply.id)
+                if edited:
+                    e_links = _result_links(edited)
+                    if (edited.message or "") != prev_txt or [x[0] for x in e_links] != prev_links:
+                        new_reply = edited
+                        break
+            except Exception:
+                pass
+            async for m in c.iter_messages(bot, min_id=base_p, limit=5):
+                if not m.out and (_result_links(m) or vinfo(m)):
+                    new_reply = m
+                    break
+        if new_reply is None:
+            break
+        cur_reply = new_reply
+        pool, cands, fallback, links, rej = _parse_candidates(cur_reply, plan, ep, loose, skip_hashes=skip_hashes)
+    note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose, links=len(links), pages=pages_checked, rej=rej[:25])
+    if not pool:
+        log("B:c0")
+        if links:
+            # The bot already answered with a file list. Asking it again only repeats the same list.
+            state["_listed"] = True
+        return None
+    return pool[:6]
+
+def _parse_candidates(reply, plan, ep, loose, skip_hashes=None):
     min_sz = MIN_EP if ep is not None else MIN_MOVIE
-    cands, fallback = [], []
-    rej = []   # coded reasons only (no titles) so a 0-result reply can be diagnosed
+    cands, fallback, rej = [], [], []
+    skip_hashes = skip_hashes or set()
     links = _result_links(reply)
     if not links and vinfo(reply):             # direct-file bot: the reply itself is the candidate
         vi0 = vinfo(reply); links = [((vi0["name"] or "") + " " + (vi0["caption"] or ""), ("direct", reply))]
     al = any_lang(plan)
     for line, action in links:
+        if _pick_hash(line) in skip_hashes:
+            rej.append(("skip", "")); continue
         qt = (re.search(r"2160p|4k|uhd|1080p|720p|480p", line, re.I) or [""])[0].lower()
         if BAD.search(line): rej.append(("bad", qt, BAD.search(line).group(0).lower())); continue
         # "Org Hindi" releases carry the original audio too, so keep them when the bot lists them.
@@ -318,15 +407,7 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
         else: fallback.append((k, line, action, reply))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
     cands.sort(key=lambda x: x[0], reverse=True)
     fallback.sort(key=lambda x: x[0], reverse=True)
-    pool = cands + fallback
-    note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose, links=len(links), rej=rej[:25])
-    if not pool:
-        log("B:c0")
-        if links:
-            # The bot already answered with a file list. Asking it again only repeats the same list.
-            state["_listed"] = True
-        return None
-    return pool[:6]
+    return cands + fallback, cands, fallback, links, rej
 
 
 LANG_NON_EN = re.compile(r"\b(hin|hindi|tam|tamil|tel|telugu|mal|kan|ben|urd|mar|guj|pan|jpn|ja|japanese|kor|ko|spa|es|fre|fra|fr|ger|deu|de|ita|it|rus|ru|chi|zho|zh|por|pt|ara|tha|ind|vie|tur|pol)\b", re.I)
@@ -374,7 +455,8 @@ async def from_bot(c, vault, plan, ep, state):
     akey = norm(plan["title"]) + "|" + str(plan.get("year") or "") + "|" + (ep_tag(plan, ep) if ep is not None else "")
     asked = state.setdefault("asked", {}); today = datetime.date.today()
     last = asked.get(akey)
-    if last and (today - datetime.date.fromisoformat(last)).days < 3 and not os.environ.get("ONLY_TITLE") and not os.environ.get("PLAN_RUN"):   # manual + plan runs skip cooldown (a plan run never stops on it)
+    is_retry = bool(_skip_vault_ids() or _skip_pick_hashes())
+    if last and (today - datetime.date.fromisoformat(last)).days < 3 and not os.environ.get("ONLY_TITLE") and not os.environ.get("PLAN_RUN") and not is_retry:   # manual + plan + retry runs skip cooldown
         log("B:cool"); return None
     for bi, bname in enumerate(bots):
         if bi: log(f"B:next{bi + 1}")
@@ -476,6 +558,8 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             lc = await _lang_check(c, got); log(f"B:lang:{lc}")
             if lc == "no":                       # no English audio (e.g. Japanese/Hindi only): try the next file, never store it
                 note(stage="fetch", rejected_noeng=vi.get("name")); continue
+            try: json.dump({"pick_hash": _pick_hash(line)}, open("last_pick.json", "w"))
+            except OSError: pass
             msg = got; break
         log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")})
     if msg is None: return None
@@ -524,8 +608,9 @@ async def main():
         st = gh_dispatch("media_ready", {"blob": blob}); log(f"R:{st}")
     return 0
 
-try:
-    rc = asyncio.run(main())
-except Exception as e:
-    note(stage="fetch", error=f"{type(e).__name__}: {str(e)[:300]}"); log("E:fetch"); rc = 1
-write_report("report_fetch.enc"); sys.exit(rc)
+if __name__ == "__main__":
+    try:
+        rc = asyncio.run(main())
+    except Exception as e:
+        note(stage="fetch", error=f"{type(e).__name__}: {str(e)[:300]}"); log("E:fetch"); rc = 1
+    write_report("report_fetch.enc"); sys.exit(rc)
