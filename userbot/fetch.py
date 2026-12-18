@@ -176,9 +176,17 @@ def _result_links(m):
             u = getattr(bt, "url", None) or ""
             if "start=" in u:
                 out.append((txt, ("url", u)))
-            elif getattr(bt, "data", None) and txt and not NAV_BTN.match(re.sub(r"^[^\w]+", "", txt)):
-                if re.search(r"\d+(?:\.\d+)?\s*(?:GB|MB)|\b(?:mkv|mp4|1080p|2160p|4k)\b", txt, re.I):
-                    out.append((txt, ("cb", (ri, ci))))
+            elif txt and not NAV_BTN.match(re.sub(r"^[^\w]+", "", txt)):
+                # BiBi Dec 18: Solo Leveling S01E12 results were listed as file buttons but skipped.
+                # Accept a file button whether it is a callback button or a URL button.
+                if re.search(r"\d+(?:\.\d+)?\s*(?:GB|MB)|\b(?:mkv|mp4|1080p|2160p|4k|720p)\b", txt, re.I):
+                    if getattr(bt, "data", None):
+                        out.append((txt, ("cb", (ri, ci))))
+                    elif u:
+                        out.append((txt, ("urlbtn", (ri, ci, u))))
+                    else:
+                        # File label is visible on the button; click it by its position.
+                        out.append((txt, ("cb", (ri, ci))))
     return out
 
 def _is_searching(m):
@@ -272,7 +280,12 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     fallback.sort(key=lambda x: x[0], reverse=True)
     pool = cands + fallback
     note(stage="fetch", bot_lines=len(cands), fallback_lines=len(fallback), loose=loose, links=len(links), rej=rej[:25])
-    if not pool: log("B:c0"); return None
+    if not pool:
+        log("B:c0")
+        if links:
+            # The bot already answered with a file list. Asking it again only repeats the same list.
+            state["_listed"] = True
+        return None
     return pool[:6]
 
 
@@ -362,8 +375,12 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             state["_hit_cap"] = True; log("B:cap"); break
         if i: log(f"B:retry{i}"); await asyncio.sleep(random.uniform(25, 50))     # polite gap between tries
         note(stage="fetch", query=q)                                               # encrypted report only
+        state.pop("_listed", None)
         cands = await ask_bot(c, bot, q, plan, ep, state, loose=i > 0)
         if cands: break
+        if state.pop("_listed", False):
+            log("B:listed")
+            break
     if not cands: return None
     msg = None; best_hd = None
     for _, line, action, reply_msg in cands[:3]:   # max 3 file requests per title
@@ -378,6 +395,21 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             m_pay = re.search(r"start=([\w-]+)", val)
             if not m_pay: continue
             await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
+        elif kind == "urlbtn":
+            ri, ci, u = val
+            m_pay = re.search(r"start=([\w-]+)", u or "")
+            if m_pay:
+                await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
+            else:
+                try:
+                    res = await flood(lambda: reply_msg.click(ri, ci)); log("B:cb")
+                    ru = getattr(res, "url", None) or ""
+                    m_pay = re.search(r"start=([\w-]+)", ru)
+                    if m_pay:
+                        await asyncio.sleep(random.uniform(3, 7))
+                        await flood(lambda: c.send_message(bot, "/start " + m_pay.group(1))); log("B:st")
+                except Exception:
+                    log("B:cbx"); continue
         else:
             ri, ci = val
             try:
