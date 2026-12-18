@@ -204,7 +204,12 @@ def sub_caption(L, a1, b2):
 def cue_times(L, a1, b2, st):
     """subtitle-cue timing (words spread evenly inside each cue) relative to clip start"""
     out = []
+    prev_cue = None
     for a, b, t in L[a1:b2 + 1]:
+        # BiBi Dec 18: some subtitle files list the same line twice at overlapping times. Keep it once.
+        if prev_cue is not None and norm(t) == norm(prev_cue[2]) and a < prev_cue[1]:
+            continue
+        prev_cue = (a, b, t)
         ww = [w for w in re.sub(r"^\s*-\s*|\s-\s", " ", t).split() if norm(w)]
         step = max(0.05, (b - a) / max(1, len(ww)))
         out += [(a - st + q * step, a - st + (q + 1) * step, w) for q, w in enumerate(ww)]
@@ -282,12 +287,13 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
                 if en - st > cap and not (s1 >= 90 and s2 >= 90 and en - st <= 48.0): en = st + cap
                 heard = " ".join(w[2] for w in ws if t0 + w[0] >= st - 0.05 and t0 + w[1] <= en + 0.05)
                 return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
+                        "cues": cue_times(L, a1, b2, st), "cue_st": st,
                         "tried": tried, "verified": True, "method": "subtitle+vocals", "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": heard[:300]}
             if unv is None and s1 >= 78 and s2 >= 78:
                 st = max(0.0, L[a1][0] - float(pad[0])); en = L[b2][1] + float(pad[-1])
                 if en - st > cap and not (s1 >= 90 and s2 >= 90 and en - st <= 48.0): en = st + cap
                 unv = {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws], "caption": sub_caption(L, a1, b2),
-                       "cues": cue_times(L, a1, b2, st), "verified": False, "unverified": True, "method": "subtitle_only",
+                       "cues": cue_times(L, a1, b2, st), "cue_st": st, "verified": False, "unverified": True, "method": "subtitle_only",
                        "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": " ".join(w[2] for w in ws)[:300]}
     if unv is not None:
         unv["tried"] = tried; return unv
@@ -304,12 +310,14 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
             ends = [e for e in (E or []) if e[1] >= a1 and e[0] >= 72 and L[e[2]][1] - L[a1][0] <= max(cap + 4, 48.0)] if end_txt else []
             if ends:
                 b2 = max(b2, max(ends, key=lambda e: (e[0], -e[1]))[2])
-            else:
+            elif not end_txt:
                 lim = min(cap, 25.0)
                 while b2 + 1 < len(L) and L[b2 + 1][1] - L[a1][0] <= lim and L[b2 + 1][0] - L[b2][1] < 2.5: b2 += 1
+            # BiBi Dec 18: when the plan has an end line that was not found, do not keep adding the next
+            # subtitle lines (up to 25 s). That pulled in dialogue and scenes the plan never asked for.
             st = max(0.0, L[a1][0] - float(pad[0])); en = L[b2][1] + float(pad[-1])
             if en - st > cap and not (ends and en - st <= 48.0): en = st + cap
-            return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st),
+            return {"st": st, "en": en, "ws": [], "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st), "cue_st": st,
                     "verified": False, "unverified": True, "method": "subtitle_start_only",
                     "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300], "heard": "", **extra}
     if ap is not None:
@@ -377,6 +385,26 @@ def speech_only(caps, ws, tol=0.3):
     if not any(ok): return caps
     i0 = ok.index(True); i1 = len(ok) - 1 - ok[::-1].index(True)
     return caps[i0:i1 + 1]        # only leading/trailing leftovers outside speech go; interior words always stay
+
+def drop_repeated_phrases(words):
+    """BiBi Dec 18: a caption phrase that comes again right after itself is shown only once.
+    Only runs of 3 or more words are checked, so short natural repeats such as "no, no" stay."""
+    keys = [norm(str(w.get("word", ""))) for w in words]
+    out, i, n = [], 0, len(words)
+    while i < n:
+        drop = 0
+        for size in range(min(12, (n - i) // 2), 2, -1):
+            a = keys[i:i + size]; b = keys[i + size:i + 2 * size]
+            if a == b and all(a) and words[i + size]["t0"] - words[i + size - 1]["t1"] < 3.0:
+                drop = size; break
+        out.append(words[i])
+        if drop:
+            out.extend(words[i + 1:i + drop])
+            i += 2 * drop
+            log("CAP:rep")
+        else:
+            i += 1
+    return out
 
 def mono(caps, dur):
     """chronological, strictly increasing word starts (snap/resync can reorder) so no word ever gets a 0-length slot"""
@@ -888,6 +916,20 @@ def build(srcs, song, plan, cat_entry, out_path):
                     m["en"] = float(m["st"]) + e_ + hold; _q["tail_trim"] = round(d0 - (e_ + hold), 2); log("H:trim")
         except Exception as e: note(stage="holdtrim", err=type(e).__name__)
     clips = [(k, s, m) for k, s, m, _q in clips]
+    # BiBi Dec 18: two dialogue blocks must not play the same part of the source twice.
+    # If a later block overlaps an earlier one, cut the overlap off so the same lines are not heard again.
+    for j in range(1, len(clips)):
+        kj, sj, mj = clips[j]
+        for ki, si, mi in clips[:j]:
+            if ki != kj: continue
+            if mj["st"] < mi["en"] and mj["en"] > mi["st"]:
+                if mj["st"] >= mi["st"] and mj["en"] > mi["en"]:
+                    mj["st"] = mi["en"]; log("D:ovcut")
+                elif mj["en"] <= mi["en"] and mj["st"] < mi["st"]:
+                    mj["en"] = mi["st"]; log("D:ovcut")
+                elif mi["st"] <= mj["st"] and mj["en"] <= mi["en"]:
+                    mj["dup"] = True; log("D:ovdup")
+    clips = [c for c in clips if not c[2].get("dup") and c[2]["en"] - c[2]["st"] >= 0.5]
     qb = {b["order"]: b for b in QA["blocks"]}
     log(f"M:{len(clips)}")
     if not clips and not music_only: raise RuntimeError("no block verified")
@@ -1022,15 +1064,26 @@ def build(srcs, song, plan, cat_entry, out_path):
             ws_clip = words_of(vocals(srcs[k], m["st"], d))
             tsrc = "vocals"
             caps, n_interp = [], 0
-            if str(m.get("method")) == "subtitle+vocals":
+            meth_ = str(m.get("method"))
+            # BiBi Dec 18: cue times were measured from the clip start at match time. The lead trim can move
+            # that start later, so shift the cues by the same amount to keep them on the spoken words.
+            cue_shift = float(m.get("cue_st", m["st"])) - float(m["st"])
+            cue_caps = [(a + cue_shift, b + cue_shift, w) for a, b, w in (m.get("cues") or []) if -0.05 <= a + cue_shift < d - 0.05]
+            cue_caps = [(max(0.0, a), min(d, b), w) for a, b, w in cue_caps]
+            if meth_ == "subtitle+vocals":
                 caps, n_interp = align(m["caption"], ws_clip, d)
-            elif str(m.get("method")) == "subtitle_exact" and m.get("cues"):
+            elif meth_.startswith("subtitle") and cue_caps:
                 # BiBi Dec 18: when the lines were accepted from the file's English subtitles (for example Japanese
                 # audio), show those subtitle words at the subtitle cue times, instead of words guessed from that audio.
-                caps = [(a, b, w) for a, b, w in m["cues"] if -0.05 <= a < d - 0.05]
-                caps = [(max(0.0, a), min(d, b), w) for a, b, w in caps]
+                caps = list(cue_caps)
                 n_interp = 0; tsrc = "subtitle_cues"
-            if not caps or n_interp / max(1, len(caps)) > 0.3:
+            if (not caps or n_interp / max(1, len(caps)) > 0.3) and m.get("caption") and cue_caps:
+                # BiBi Dec 18 (Demon Slayer "I'm sorry" repeat): when Whisper could not line up the subtitle words,
+                # the captions used to be replaced by whatever Whisper guessed from the audio. On Japanese or noisy
+                # audio that guess made up lines that are not in the scene, and repeated them ("I'm sorry", "I'm not
+                # taking my time"). Use the subtitle text at the subtitle times instead.
+                caps = list(cue_caps); n_interp = 0; tsrc = "subtitle_cues"; log("CAP:sub")
+            if not caps or (n_interp / max(1, len(caps)) > 0.3 and tsrc != "subtitle_cues"):
                 caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if a < d - 0.05]; n_interp = 0; tsrc = "whisper_words"
             if tsrc != "subtitle_cues":
                 caps = speech_only(caps, ws_clip)
@@ -1329,6 +1382,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                   for i, w in enumerate(cap_.get("highlight_words") or [])}
             def faces_px(tt):
                 return [(f[0] * 2, f[1] * 2, f[2] * 2, f[3] * 2) for f in faces_at(tt)]
+            words = drop_repeated_phrases(words)
             QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr, faces_px, hl, CW, CH, fx=cap_.get("fx") or os.environ.get("CAPTION_FX") or "minimal_pro")
             sky = True; log("CAP:kw")
         except Exception as e:
