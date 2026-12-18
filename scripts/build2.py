@@ -844,7 +844,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             # but the audio check rejected them (dubbed/Hindi audio or music over the speech).
             # If both the planned start line and the planned end line match the subtitle text closely,
             # cut at that subtitle timing instead of failing the edit.
-            if not ok_ and m.get("method") == "subtitle_only" and m.get("st") is not None:
+            if not ok_ and m.get("method") in ("subtitle_only", "subtitle_start_only") and m.get("st") is not None:
                 from rapidfuzz import fuzz
                 mt_ = norm(m.get("matched") or "")
                 ss_ = fuzz.partial_ratio(norm(s["dialogue_start_text"]), mt_) if mt_ else 0

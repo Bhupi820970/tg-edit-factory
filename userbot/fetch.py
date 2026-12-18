@@ -120,7 +120,32 @@ def ep_matches(plan, n, ep, loose=False):
     if re.search(rf"\bs0?{s_num}\s*(?:e|ep|episode)\s*0?{e_num}\b", n): return True
     if re.search(rf"\bseason\s*0?{s_num}\b.*\b(?:e|ep|episode)\s*0?{e_num}\b", n): return True
     if ep_tag(plan, ep).lower() in n.replace(" ", ""): return True
+    # Release names such as "[SubsPlease] Ore dake Level Up na Ken - 12" write the episode after a dash.
+    # Normalization removes the dash, leaving "... ken 12 1080p".
+    # Do not use this when the file name names a different season.
+    other_season = re.search(r"\bs0?(\d+)\s*(?:e|ep|episode)\s*0?\d+\b", n) or re.search(r"\bseason\s*0?(\d+)\b", n)
+    if other_season and int(other_season.group(1)) != s_num: return False
+    if re.search(rf"\b0?{e_num}\s+(?:\d{{3,4}}p|4k|uhd)\b", n) or re.search(rf"\b0?{e_num}$", n): return True
     if loose and re.search(rf"\b(?:e|ep|episode)\s*0?{e_num}\b", n): return True
+    return False
+
+# Alternate names used in file names. A file named with one of these is the same title.
+TITLE_ALIASES = {
+    "jujutsu kaisen": ["jjk"],
+    "solo leveling": ["ore dake level up na ken"],
+    "demon slayer": ["kimetsu no yaiba"],
+    "attack on titan": ["shingeki no kyojin"],
+}
+
+def _alias_hit(plan, n):
+    title = norm(plan.get("title") or "")
+    for key, alts in TITLE_ALIASES.items():
+        if key in title and any(re.search(rf"\b{re.escape(a)}\b", n) for a in alts):
+            return True
+    for sq in (plan.get("search_queries") or []):
+        q = norm(re.sub(r"\b(?:s\d+\s*e\d+|season\s*\d+|episode\s*\d+|\d{3,4}p|english|dub)\b", " ", str(sq), flags=re.I))
+        if q and len(q) >= 3 and re.search(rf"\b{re.escape(q)}\b", n):
+            return True
     return False
 
 def matches(plan, name, ep, loose=False):
@@ -129,7 +154,7 @@ def matches(plan, name, ep, loose=False):
     toks = norm(base_title).split()
     if loose:    # drop filler words (chapter/part/the/movie...) so "John Wick 3 Parabellum" still matches "...Chapter 3..."
         toks = [t for t in norm(NOISE.sub(" ", base_title)).split()] or toks
-    if not all(t in n.split() or t in n for t in toks): return False
+    if not all(t in n.split() or t in n for t in toks) and not _alias_hit(plan, n): return False
     if plan.get("year") and plan["content_type"] == "movie":
         y = int(plan["year"])
         yrs = [int(x) for x in YEAR_RE.findall(n)]
@@ -272,7 +297,9 @@ async def ask_bot(c, bot, q, plan, ep, state, loose):
     for line, action in links:
         qt = (re.search(r"2160p|4k|uhd|1080p|720p|480p", line, re.I) or [""])[0].lower()
         if BAD.search(line): rej.append(("bad", qt, BAD.search(line).group(0).lower())); continue
-        if not al and _is_hindi_only(line): rej.append(("hin", qt)); continue
+        # "Org Hindi" releases carry the original audio too, so keep them when the bot lists them.
+        org_dual = bool(re.search(r"\b(org|original)\b", line, re.I))
+        if not al and _is_hindi_only(line) and not org_dual: rej.append(("hin", qt)); continue
         if not matches(plan, line, ep, loose): rej.append(("nomatch", qt)); continue
         k, sz = rank(line, plan.get("year"))
         if sz and not (min_sz <= sz <= MAX): rej.append(("size", qt, round(sz / 1024 ** 3, 1))); continue
