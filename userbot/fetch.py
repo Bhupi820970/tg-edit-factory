@@ -92,6 +92,11 @@ def query_variants(plan, ep):
             cand.append(f"{core} {tag}")
     else:
         cand.append(base_ct + yr + " 1080p")       # bot searches filenames: ask for 1080p directly
+        # movie alternate title from the plan must be inside the 3-DM cap (it used to sit after the slice)
+        for sq in (plan.get("search_queries") or []):
+            csq = clean_title(sq)
+            if csq and norm(csq) != norm(base_ct):
+                cand.append(csq + " 1080p")
         cand.append(base_ct + " 1080p")
         cand.append(base_ct + yr)
         cand.append(base_ct)
@@ -192,16 +197,21 @@ async def from_vault(c, vault, plan, ep, state):
     idx = state.setdefault("vault_index", {})
     eng_ids = set(state.get("vault_eng_ids") or [])
     al = any_lang(plan)
-    if key in idx and (al or idx[key] in eng_ids) and idx[key] not in set(state.get("vault_noeng") or []):
+    low = set(state.get("vault_lowres") or [])
+    if key in idx and idx[key] not in low and (al or idx[key] in eng_ids) and idx[key] not in set(state.get("vault_noeng") or []):
         return idx[key], key
     # whole vault (not just the newest 300). A file already in the vault is ALWAYS used before asking the bot:
     # English-tagged/verified first, then any untagged non-Hindi file (original-language releases carry no "English" tag).
     # Only files proven to have no English audio and no English subtitles (vault_noeng) are skipped.
-    bad = set() if al else set(state.get("vault_noeng") or []); second = None
+    bad = set() if al else set(state.get("vault_noeng") or [])
+    bad |= set(state.get("vault_lowres") or [])   # files render already rejected as low resolution
+    second = None
     anyl = set(state.get("vault_anylang_ids") or [])   # fetched for music_only, language never checked
     async for m in c.iter_messages(vault, limit=None):
         i = vinfo(m)
         if not i or m.id in bad: continue
+        w_, h_ = i.get("w") or 0, i.get("h") or 0
+        if (w_ or h_) and not (h_ >= 700 or w_ >= 1200): continue
         lbl = i["name"] + " " + i["caption"]
         if not al and (_is_hindi_only(lbl) or (m.id in anyl and m.id not in eng_ids)): continue
         # never a trailer/teaser/short clip as the source (it carries logos and wrong shots): name check + real length check

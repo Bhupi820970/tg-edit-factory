@@ -518,6 +518,8 @@ async def tg_part(blob):
     from plan_tools import validate, add_history
     data = json.loads(dec_bytes(blob.encode()))
     plan = validate(data["plan"]); ids = data["vault_ids"]
+    try: json.dump(list(ids.values()), open("fail_src_ids.json", "w"))
+    except Exception: pass
     catalog = load_enc("data/songs_catalog.enc", {"songs": []})
     entry = next((s for s in catalog["songs"] if s["id"] == plan["song"]["catalog_id"]), None)
     if entry is None and plan["song"].get("name"):

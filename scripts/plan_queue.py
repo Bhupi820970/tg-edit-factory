@@ -188,7 +188,7 @@ def tell_fail(plan, why):
     subprocess.run([sys.executable, os.path.join(ROOT, "scripts/notify.py"), msg], cwd=ROOT)
 
 def cleanup():
-    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png", "fail_code.txt"], cwd=ROOT)
+    subprocess.run(["rm", "-rf", "work", "final.mp4", "plan.json", "render_blob.txt", "dl_tmp.bin", "contact.png", "fail_code.txt", "fail_src_ids.json"], cwd=ROOT)
 
 def process(plan, fid, n, state_marks=True):
     """fetch -> render for one validated plan. returns (ok, reason, auth_failed, cap_hit)."""
@@ -203,6 +203,17 @@ def process(plan, fid, n, state_marks=True):
     rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
     fc = os.path.join(ROOT, "fail_code.txt")
     code = open(fc).read().strip() if (rc != 0 and os.path.exists(fc)) else ""
+    if code == "lowres":
+        try:
+            from common import load_enc, save_enc
+            bad_ids = json.load(open(os.path.join(ROOT, "fail_src_ids.json")))
+            st = load_enc("data/state.enc", {})
+            cur = set(st.get("vault_lowres") or [])
+            cur.update(int(x) for x in bad_ids)
+            st["vault_lowres"] = sorted(cur)[-500:]
+            save_enc("data/state.enc", st)
+        except Exception:
+            pass
     cleanup()
     return rc == 0, ("auth" if auth else code if code in WHY_MSG else "render"), auth, False
 
