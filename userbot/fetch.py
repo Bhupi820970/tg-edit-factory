@@ -348,6 +348,15 @@ async def _lang_check(c, msg):
     # locate the planned lines, so English subtitles make it usable even when the audio is Japanese.
     eng_sub = any(re.search(r"\b(eng|en|english)\b", t) for t in subs)
     if eng_sub: return "eng"
+    # BiBi Dec 18: JJK was rejected with B:lang:no. The renderer can read text subtitles that have no
+    # language tag (empty or "und"), so such a file can still match the planned lines. Keep it;
+    # the dialogue check later rejects it if those subtitles do not contain the planned lines.
+    text_codecs = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+    untagged_text_sub = any(
+        s.get("codec_type") == "subtitle" and s.get("codec_name") in text_codecs
+        and (s.get("tags") or {}).get("language", "").lower() in ("", "und")
+        for s in ss)
+    if untagged_text_sub: return "eng"
     if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"
     if any(LANG_NON_EN.search(t) for t in auds) and not any(not t.strip() for t in auds): return "no"
     nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or "")).replace(".", " ").replace("_", " ")
