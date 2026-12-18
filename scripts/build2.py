@@ -1398,7 +1398,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             # Dialogue edits use English audio, so the cut must be confirmed by the audio. If the audio search
             # above did not find the planned lines, the block fails instead of cutting an unconfirmed scene.
         if not ok_:
-            # BiBi Dec 19: Endgame's "I am... inevitable." and "And I... Iron Man." were found in the subtitles,
+            # BiBi Dec 19: some planned lines were found in the subtitles,
             # but transcription did not confirm them, so the whole edit failed. Check those places again by
             # lining the planned words up with the clip's audio. Only a place where the audio supports the
             # planned words is used, and the caption times come from that same audio alignment.
