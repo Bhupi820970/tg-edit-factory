@@ -127,6 +127,14 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, 
         a = max(float(w["t0"]), prev + 0.06); ws.append((w["word"], a, max(float(w["t1"]), a + 0.12))); prev = a
     ch = chunks_of(ws, fs, bw - 2 * 60)
     ev, rows, pi = [], [], [0]
+    # BiBi Dec 18: captions must not jump up and down. Choose one position for the whole edit,
+    # using all faces seen while captions are shown, and keep every caption at that same spot.
+    all_faces = []
+    for c in ch:
+        a0 = c[0][1]; e = c[-1][2] + 0.15
+        for q in (0.0, 0.5, 1.0): all_faces += faces_at(a0 + (e - a0) * q) or []
+    fixed_tw = max([text_w(" ".join(w[0] for w in c), fs) for c in ch] or [tw_default := 100])
+    fixed_x, fixed_y, fixed_ov = place(all_faces, bx, p0, p1, bw, min(fixed_tw, bw - 2 * 60), th)
     for n, c in enumerate(ch):
         a0 = c[0][1]; e = c[-1][2] + 0.15
         if n + 1 < len(ch): e = min(e, ch[n + 1][0][1] - 0.02)
@@ -134,7 +142,7 @@ def build(words, path, box, pic_rows, faces_at, highlight=None, W=2160, H=3840, 
         txt = " ".join(w[0] for w in c); tw = text_w(txt, fs)
         faces = []
         for q in (0.0, 0.5, 1.0): faces += faces_at(a0 + (e - a0) * q) or []
-        x, y, ov = place(faces, bx, p0, p1, bw, tw, th)
+        x, y, ov = fixed_x, fixed_y, fixed_ov
         cols = colours(c, hl, pi)
         rows.append({"t0": round(a0, 2), "t1": round(e, 2), "x": round(x), "y": round(y), "w": round(tw), "face_ov": round(ov),
                      "in_pic": bool(p0 <= y - th / 2 and y + th / 2 <= p1), "kw": sum(1 for k in cols if k != "#FFFFFF")})

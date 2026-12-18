@@ -982,10 +982,12 @@ def build(srcs, song, plan, cat_entry, out_path):
         """allowed montage range: movies never in the last min(300 s, 8%); episodes/anime skip OP head + ED tail (last 12%)"""
         try: dur_k = float(infos[k][0].get("format", {}).get("duration") or 0) or _src_len(srcs[k])
         except Exception: dur_k = _src_len(srcs[k])
-        if ckind == "movie" and dur_k > 1800: return 60.0, min(dur_k - 300.0, dur_k * 0.92)
+        # BiBi Dec 18: movies can have a post-credit scene after the end credits, so leave out the final part.
+        if ckind == "movie" and dur_k > 1800: return 90.0, min(dur_k - 420.0, dur_k * 0.88)
         if dur_k > 900:
-            if ckind in ("anime", "series", "cartoon"): return min(90.0, dur_k * 0.06), dur_k * 0.88
-            return min(150.0, dur_k * 0.1), dur_k * 0.88
+            # BiBi Dec 18: skip the intro at the start and the credits / post-credit scene at the end.
+            if ckind in ("anime", "series", "cartoon"): return min(120.0, dur_k * 0.08), dur_k * 0.84
+            return min(150.0, dur_k * 0.1), dur_k * 0.84
         return 0.0, dur_k * 0.88
     def _clamp(k, t, d):
         lo, hi = _safe(k)
@@ -1022,12 +1024,19 @@ def build(srcs, song, plan, cat_entry, out_path):
             caps, n_interp = [], 0
             if str(m.get("method")) == "subtitle+vocals":
                 caps, n_interp = align(m["caption"], ws_clip, d)
+            elif str(m.get("method")) == "subtitle_exact" and m.get("cues"):
+                # BiBi Dec 18: when the lines were accepted from the file's English subtitles (for example Japanese
+                # audio), show those subtitle words at the subtitle cue times, instead of words guessed from that audio.
+                caps = [(a, b, w) for a, b, w in m["cues"] if -0.05 <= a < d - 0.05]
+                caps = [(max(0.0, a), min(d, b), w) for a, b, w in caps]
+                n_interp = 0; tsrc = "subtitle_cues"
             if not caps or n_interp / max(1, len(caps)) > 0.3:
                 caps = [(a, b, getattr(w, "raw", "") or str(w)) for a, b, w in ws_clip if a < d - 0.05]; n_interp = 0; tsrc = "whisper_words"
-            caps = speech_only(caps, ws_clip)
-            try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
-            except Exception as e: note(stage="snap", err=type(e).__name__)
-            caps = resync(srcs[k], m["st"], d, caps)
+            if tsrc != "subtitle_cues":
+                caps = speech_only(caps, ws_clip)
+                try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
+                except Exception as e: note(stage="snap", err=type(e).__name__)
+                caps = resync(srcs[k], m["st"], d, caps)
             caps = mono(caps, d)
             qb[s["order"]]["caption_timing"] = tsrc
             med, nm = sync_check(srcs[k], m["st"], d, caps)
@@ -1058,7 +1067,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             def _credit_text(arr, tc):
                 """OP/ED staff text drawn over animation: thin, high-contrast text rows that stay STILL while the picture moves.
                 anime/series only; stricter inside the usual OP window (2-7 min) and the ED tail."""
-                if ckind not in ("anime", "series", "cartoon"): return False
+                # BiBi Dec 18: movies and web series can also show intro or credit text, so check every type.
                 try:
                     lo_s, hi_s = _safe_cur
                     in_op = 100.0 <= tc <= 450.0 or tc >= hi_s - 30.0
@@ -1145,6 +1154,21 @@ def build(srcs, song, plan, cat_entry, out_path):
                     nxt_tr = (specs[j + 1].get("transition") if j + 1 < len(specs) and j + 1 <= len(grid) - 2 else "cut") or "cut"
                     tail_ = XF_SEC if nxt_tr == "crossfade" else 0.0
                     t = max(0.0, float(t))
+                    # BiBi Dec 18: GoT had a short post-credit clip. Planned montage shots must stay out of the
+                    # opening and the ending (credits / post-credits), and must not show credit text.
+                    lo_e, hi_e = _safe_cur
+                    if not (lo_e <= t and t + d_j <= hi_e):
+                        t = _clamp(k, t, d_j); log("MN:edge")
+                    # _best_action_ts returns None when the spot is black or shows credit text.
+                    pr_ = _best_action_ts(srcs[k], t, d_j)
+                    if pr_ is None:
+                        alt_ = None
+                        for q3 in range(30):
+                            cand_ = lo_e + ((q3 * 0.6180339887 + j * 0.137) % 1.0) * max(1.0, hi_e - lo_e - d_j)
+                            if _free(k, cand_, d_j) and _best_action_ts(srcs[k], cand_, d_j) is not None:
+                                alt_ = _best_action_ts(srcs[k], cand_, d_j); break
+                        if alt_ is not None:
+                            t = alt_; log("MN:nointro")
                     g_ = grade
                     if drop_grade and drop_at is not None and grid[j] >= drop_at - 0.05: g_ = grade_of(drop_grade)
                     QA.setdefault("montage_src_t", []).append(round(t, 1))
@@ -1171,7 +1195,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                     if tt is None or not _free(k, tt, d):      # last resort: plain unique spot, never a repeat
                         for q2 in range(200):
                             tt = lo_ + ((q2 * 0.381966 + j * 0.7548) % 1.0) * max(1.0, hi_ - lo_ - d)
-                            if _free(k, tt, d): break
+                            if _free(k, tt, d) and _best_action_ts(srcs[k], tt, d) is not None: break
                     t = tt if tt is not None else _clamp(k, t, d)
                     log("MN:fresh")
                 QA.setdefault("montage_src_t", []).append(round(t, 1))

@@ -257,3 +257,7 @@ m32 | X-COOL! (Ultra Slowed) | anime_aura | 92 | 148s | start 0 | drop 7.94
 Roz 11:00 IST pe GitHub "intake" Drive se naya plan padhta hai. Telegram userbot (spare account) Raw_Media_Vault mein movie dhundta hai;
 na mile to AUTO FILTER BOT se best 1080p file leta hai, vault mein forward karta hai, phir "render" chalta hai.
 Final 4K video channel **Final_4K_Outputs** mein aata hai. Plan na mile to Telegram Saved Messages mein note aata hai.
+
+
+## Intro, credits and post-credit scenes (BiBi, Dec 18, 2026)
+For every movie, web series, anime or cartoon, never put an intro, opening theme, ending theme, end credits, post-credit scene, recap, or next-episode preview into dialogue clips or montage shots. These can appear at the beginning, in the middle, or at the end of the source. Choose only story scenes with the characters.

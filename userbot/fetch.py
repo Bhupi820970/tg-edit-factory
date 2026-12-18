@@ -317,7 +317,11 @@ async def _lang_check(c, msg):
     auds = [tag(s) for s in ss if s.get("codec_type") == "audio"]
     subs = [tag(s) for s in ss if s.get("codec_type") == "subtitle"]
     if any(LANG_EN.search(t) for t in auds): return "eng"
-    if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"     # every audio track tagged non-English (Eng subs alone don't count)
+    # BiBi Dec 18: Demon Slayer S02E07 was labelled JAPANESE. A file with English subtitles inside can still
+    # locate the planned lines, so English subtitles make it usable even when the audio is Japanese.
+    eng_sub = any(re.search(r"\b(eng|en|english)\b", t) for t in subs)
+    if eng_sub: return "eng"
+    if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"
     if any(LANG_NON_EN.search(t) for t in auds) and not any(not t.strip() for t in auds): return "no"
     nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or "")).replace(".", " ").replace("_", " ")
     if re.search(r"\b(hindi|hin|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|urdu)\b", nm, re.I) and not re.search(r"\b(eng|english|multi|dual)\b", nm, re.I):
