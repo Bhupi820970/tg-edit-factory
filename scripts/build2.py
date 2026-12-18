@@ -155,6 +155,51 @@ def vocals48(src, start, dur):
     QA["vox_sep"] = "bandpass_fallback"; log("VX:fb")
     return np.array(pcm(src, start, dur, SR, 2, "highpass=f=110,lowpass=f=7500,afftdn=nr=10"), np.float32)
 
+# BiBi Dec 18: speech-recognition results are saved per title in the Telegram Edit_Data_Vault, tied to the exact
+# source file, so a later edit of the same movie/episode reuses them instead of running demucs + whisper again.
+SRC_KEY_OF = {}          # source path/url -> source key k (set by build)
+SRC_FP = {}              # source path/url -> fingerprint of the exact Telegram file (set by render.py)
+_VOICE_HITS = [0]
+
+def _audio_sig(src):
+    return f"{_VOX_MAP.get(src) or ''}|{'raw' if src in VOX_RAW else 'vox'}"
+
+def _pack_words(ws):
+    return [[round(float(a), 3), round(float(b), 3), str(w), getattr(w, "raw", "") or ""] for a, b, w in ws]
+
+def _unpack_words(rows):
+    out = []
+    for a, b, w, raw in rows:
+        x = W(str(w)); x.raw = str(raw or "")
+        out.append((float(a), float(b), x))
+    return out
+
+def src_words(src, start, dur, model="small.en", vad=True):
+    """words_of(vocals(src, start, dur)) with the result saved for later renders of the same source file."""
+    k = SRC_KEY_OF.get(src)
+    fp = SRC_FP.get(src)
+    vk = f"{model}|{int(bool(vad))}|{_audio_sig(src)}|{float(start):.3f}|{float(dur):.3f}"
+    if k and fp:
+        cin = CACHE_IN.get(k) or {}
+        if cin.get("src_fp") == fp:
+            hit = (cin.get("voice") or {}).get(vk)
+            if hit is not None:
+                try:
+                    out = _unpack_words(hit)
+                    _VOICE_HITS[0] += 1
+                    if _VOICE_HITS[0] == 1: log("VC:voice")
+                    _co(k).setdefault("voice", {})[vk] = hit
+                    _co(k)["src_fp"] = fp
+                    return out
+                except Exception:
+                    pass
+    out = words_of(vocals(src, start, dur), model, vad)
+    if k and fp:
+        co = _co(k)
+        co.setdefault("voice", {})[vk] = _pack_words(out)
+        co["src_fp"] = fp
+    return out
+
 _VW = {}
 def vwords(src, a, b, step=50, ctx=5):
     """absolute-time words from demucs vocals over [a,b], cached in 50 s chunks (+5 s context each side)"""
@@ -165,7 +210,7 @@ def vwords(src, a, b, step=50, ctx=5):
         key_ = (src, c)
         if key_ not in _VW:
             s0 = max(0.0, c * step - ctx)
-            ws = words_of(vocals(src, s0, step + 2 * ctx))
+            ws = src_words(src, s0, step + 2 * ctx)
             _VW[key_] = [(s0 + x, s0 + y, w) for x, y, w in ws if c * step <= s0 + x < (c + 1) * step]
         out += _VW[key_]
     return [w for w in out if a - 1 <= w[0] <= b + 1]
@@ -282,6 +327,81 @@ def transcript_match(src, start_txt, end_txt, ap, pad, cap, radii=(60, 120, 240)
                     "verified": True, "method": "vocals_transcript", "radius": r, "matched": ""}
     return None
 
+def _line_scores(ws, start_txt, end_txt):
+    es = toks(start_txt)
+    rs, i0, _ = find_seq(es, ws)
+    if end_txt:
+        if i0 is None:
+            return rs, 0.0, None, None
+        re_, _, j1 = find_seq(toks(end_txt), ws, last=True, lo=i0)
+        return rs, re_, i0, j1
+    return rs, rs, i0, find_seq(es, ws)[2]
+
+def _sub_caption_near(L, start_txt, end_txt, st, en):
+    """subtitle wording of the lines inside [st, en], when those subtitle lines match the planned lines"""
+    S = [c for c in sub_cands(L, start_txt, None) if st - 3 <= L[c[1]][0] <= en + 1]
+    if not S: return None, None
+    s1, a1, b1 = max(S, key=lambda c: c[0])
+    b2 = b1
+    if end_txt:
+        E = [c for c in sub_cands(L, end_txt, None) if c[1] >= a1 and L[c[2]][1] <= en + 3]
+        if E: b2 = max(max(E, key=lambda c: c[0])[2], b1)
+    else:
+        while b2 + 1 < len(L) and L[b2 + 1][1] <= en + 0.5: b2 += 1
+    return sub_caption(L, a1, b2), cue_times(L, a1, b2, st)
+
+def cached_block(src, L, s, hit, cap):
+    """BiBi Dec 18: a dialogue block saved by an earlier render of this title is reused only if the audio
+    of that saved clip really says the planned start and end lines. Otherwise the normal search runs."""
+    try:
+        if not hit or len(hit) < 2: return None
+        st, en = float(hit[0]), float(hit[1])
+        if en - st < 0.5 or en - st > max(cap + 4, 48.0) + 1: return None
+        ws = src_words(src, st, en - st)
+        rs, re_, i0, j1 = _line_scores(ws, s["dialogue_start_text"], s.get("dialogue_end_text"))
+        if not (rs >= 0.68 and re_ >= 0.68 and i0 is not None and j1 is not None and j1 >= i0): return None
+        capt, cues = _sub_caption_near(L, s["dialogue_start_text"], s.get("dialogue_end_text"), st, en)
+        if not capt:
+            capt = [w for w in (s["dialogue_start_text"] + " " + (s.get("dialogue_end_text") or "")).split() if norm(w)]
+            cues = []
+        seg = [(a, b, w) for a, b, w in ws]
+        return {"st": st, "en": en, "ws": seg, "caption": capt, "cues": cues or [], "cue_st": st,
+                "verified": True, "method": "vocals_transcript", "cached": True,
+                "matched": " ".join(capt)[:300], "heard": " ".join(str(w[2]) for w in ws)[:300]}
+    except Exception as e:
+        note(stage="vc_block", err=type(e).__name__)
+        return None
+
+def subtitle_spot_check(src, L, start_txt, end_txt, pad, cap, avoid=None):
+    """BiBi Dec 18: before a long audio search (up to +-8 min), check the short audio at every place in the
+    whole subtitle track where the planned start line appears. The audio still has to say the planned lines."""
+    try:
+        S = sorted(sub_cands(L, start_txt, None), key=lambda c: -c[0])
+        seen = []
+        for s1, a1, b1 in S[:6]:
+            t_ = L[a1][0]
+            if any(abs(t_ - x) < 2 for x in seen): continue
+            seen.append(t_)
+            b2 = b1
+            if end_txt:
+                E = [c for c in sub_cands(L, end_txt, None) if c[1] >= a1 and L[c[2]][1] - L[a1][0] <= max(cap + 4, 48.0)]
+                if E: b2 = max(max(E, key=lambda c: (c[0], -c[1]))[2], b1)
+            t0, t1 = max(0.0, L[a1][0] - 2.0), L[b2][1] + 2.0
+            if t1 - t0 > max(cap + 4, 48.0) + 4: t1 = t0 + max(cap + 4, 48.0) + 4
+            ws = src_words(src, t0, t1 - t0)
+            rs, re_, i0, j1 = _line_scores(ws, start_txt, end_txt)
+            if rs >= 0.68 and re_ >= 0.68 and i0 is not None and j1 is not None and j1 >= i0:
+                st = t0 + ws[i0][0] - float(pad[0]); en = t0 + ws[j1][1] + float(pad[-1])
+                if en - st > cap and en - st > 48.0: en = st + cap
+                return {"st": st, "en": en, "ws": [(t0 + a - st, t0 + b - st, w) for a, b, w in ws],
+                        "caption": sub_caption(L, a1, b2), "cues": cue_times(L, a1, b2, st), "cue_st": st,
+                        "verified": True, "method": "subtitle+vocals",
+                        "matched": " / ".join(x[2] for x in L[a1:b2 + 1])[:300],
+                        "heard": " ".join(str(w[2]) for w in ws)[:300]}
+    except Exception as e:
+        note(stage="sub_spot", err=type(e).__name__)
+    return None
+
 def match_block(src, L, start_txt, end_txt, ap, pad, cap):
     """verified -> subtitle match + whisper-on-demucs-vocals check. else unverified subtitle-only (both >=95),
     else vocals-transcript search. never pads with filler."""
@@ -301,7 +421,7 @@ def match_block(src, L, start_txt, end_txt, ap, pad, cap):
         _, _, a1, b1, a2, b2, s1, s2 = p
         for pa, pb in ((2.0, 2.0), (0.8, 1.0)):
             t0, t1 = max(0.0, L[a1][0] - pa), L[b2][1] + pb
-            ws = words_of(vocals(src, t0, t1 - t0))
+            ws = src_words(src, t0, t1 - t0)
             rs, i0, _ = find_seq(es, ws)
             if end_txt:
                 re_, _, j1 = find_seq(ee, ws, last=True, lo=i0 or 0) if i0 is not None else (0, None, None)
@@ -694,7 +814,7 @@ def resync(src, st, d, caps):
     try:
         if not caps: return caps
         pre = min(1.5, st)
-        ws = [(a - pre, b - pre, w) for a, b, w in words_of(vocals(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
+        ws = [(a - pre, b - pre, w) for a, b, w in src_words(src, st - pre, d + 3.0, "base.en") if -0.3 <= a - pre <= d]
         if not ws: return caps
         sm = difflib.SequenceMatcher(None, [norm(w) for _, _, w in caps], [w[2] for w in ws], autojunk=False)
         off = [None] * len(caps)
@@ -719,7 +839,7 @@ def sync_check(src, st, d, caps):
     """independent second whisper pass (base.en, padded window) -> median |caption start - spoken start| in ms"""
     try:
         pre = min(1.5, st)
-        ws = [(a - pre, b - pre, w) for a, b, w in words_of(vocals(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
+        ws = [(a - pre, b - pre, w) for a, b, w in src_words(src, st - pre, d + 3.0, "base.en") if -0.3 <= a - pre <= d]
         a = [norm(w) for _, _, w in caps]; b = [w[2] for w in ws]
         sm = difflib.SequenceMatcher(None, a, b, autojunk=False); d = []
         for blk in sm.get_matching_blocks():
@@ -735,7 +855,7 @@ def realign_if_drift(src, st, d, caps, max_drift_ms=250):
         return caps, med, nm, False
     try:
         pre = min(1.5, st)
-        ws = [(a - pre, b - pre, w) for a, b, w in words_of(vocals(src, st - pre, d + 3.0), "base.en") if -0.3 <= a - pre <= d]
+        ws = [(a - pre, b - pre, w) for a, b, w in src_words(src, st - pre, d + 3.0, "base.en") if -0.3 <= a - pre <= d]
         a = [norm(w) for _, _, w in caps]; b = [w[2] for w in ws]
         sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
         signed = []
@@ -1067,6 +1187,8 @@ def build(srcs, song, plan, cat_entry, out_path):
     if lang_free: log("A:free")
     log("Q:ok")
     def key(ep): return str(ep) if (ep is not None and str(ep) in srcs) else ("main" if "main" in srcs else next(iter(srcs)))
+    SRC_KEY_OF.clear()
+    for _k0, _p0 in srcs.items(): SRC_KEY_OF[_p0] = _k0
     def subs_of(k):
         if k not in subs:
             cs = (CACHE_IN.get(k) or {}).get("subs") or []
@@ -1097,8 +1219,20 @@ def build(srcs, song, plan, cat_entry, out_path):
             hit = (CACHE_IN.get(k) or {}).get("blocks", {}).get(bk)
             if hit: ap = float(hit[0]); log("VC:blk")       # known exact spot from an earlier render of this title
         except Exception: log("VC:w:blk")
+        hit_blk = None
+        try:
+            hit_blk = (CACHE_IN.get(k) or {}).get("blocks", {}).get(bk)
+            fp_old = (CACHE_IN.get(k) or {}).get("src_fp")
+            if fp_old and SRC_FP.get(srcs[k]) and fp_old != SRC_FP.get(srcs[k]):
+                hit_blk = None      # saved from a different file of this title: its times do not apply
+        except Exception:
+            hit_blk = None
         cap = float(s.get("max_clip_sec") or 30)
-        m = match_block(srcs[k], Ls, s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
+        m = cached_block(srcs[k], Ls, s, hit_blk, cap)
+        if m is not None:
+            log("VC:blkok")
+        else:
+            m = match_block(srcs[k], Ls, s["dialogue_start_text"], s.get("dialogue_end_text"), ap, s.get("pad") or [0.2, 0.35], cap)
         q = {"order": s["order"], "expected": (s["dialogue_start_text"] + " ... " + (s.get("dialogue_end_text") or ""))[:200],
              "tried": m.get("tried")}
         # BiBi Dec 18 (Endgame + Weathering wrong-scene fix): the scene is found by the plan's exact lines (subtitle text,
@@ -1113,14 +1247,15 @@ def build(srcs, song, plan, cat_entry, out_path):
             return sum(b_.size for b_ in sm_.get_matching_blocks()) / len(want_)
         ok_ = bool(m.get("verified")) and m.get("method") in ("subtitle+vocals", "vocals_transcript")
         if not ok_ and m.get("method") in ("subtitle_only", "subtitle_start_only") and m.get("st") is not None:
-            hw_ = words_of(vocals(srcs[k], m["st"], m["en"] - m["st"]))
+            hw_ = src_words(srcs[k], m["st"], m["en"] - m["st"])
             ht_ = " ".join(str(w[2]) for w in hw_)
             cv_ = _cover(ht_); q["whisper_cover"] = round(cv_, 2)
             if cv_ >= PLAN_COVER_MIN:
                 m.update({"ws": list(hw_), "heard": ht_[:300], "verified": True, "unverified": False, "method": m["method"] + "+whisper"}); ok_ = True; log("M:wv")
             else:
-                tm_ = None
-                for ap_ in [m.get("st")] + ([ap] if ap is not None else []):
+                tm_ = subtitle_spot_check(srcs[k], Ls, s["dialogue_start_text"], s.get("dialogue_end_text"), s.get("pad") or [LEAD_PAD, HOLD_DEF], cap)
+                if tm_: log("M:subspot")
+                for ap_ in ([] if tm_ else [m.get("st")] + ([ap] if ap is not None else [])):
                     tm_ = transcript_match(srcs[k], s["dialogue_start_text"], s.get("dialogue_end_text"), float(ap_), s.get("pad") or [LEAD_PAD, HOLD_DEF], cap, radii=(120, 300, 480))
                     if tm_: break
                 if tm_: m = tm_; ok_ = True; log("M:suboff:fix")
@@ -1140,7 +1275,11 @@ def build(srcs, song, plan, cat_entry, out_path):
                   "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
         if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
         QA["blocks"].append(q)
-        if m.get("st") is not None and not m.get("unverified"): _co(k)["blocks"][bk] = [round(float(m["st"]), 2), round(float(m["en"]), 2)]
+        if m.get("st") is not None and not m.get("unverified"):
+            _co(k)["blocks"][bk] = [round(float(m["st"]), 2), round(float(m["en"]), 2)]
+            _co(k).setdefault("clips", {})[bk] = {"st": round(float(m["st"]), 2), "en": round(float(m["en"]), 2),
+                                                  "start": s["dialogue_start_text"][:200], "end": (s.get("dialogue_end_text") or "")[:200],
+                                                  "method": str(m.get("method"))}
         clips.append((k, s, m, q))
     log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
     n_req = len(plan["scenes"]); QA["preflight"] = {"requested": n_req, "resolved": len(clips),
@@ -1152,7 +1291,7 @@ def build(srcs, song, plan, cat_entry, out_path):
     for _k, s, m, _q in clips:      # no dead footage: start ~0.7 s before the FIRST PLANNED word, end 1-2 s after the LAST one
         try:
             d0 = float(m["en"]) - float(m["st"])
-            wsc = words_of(vocals(srcs[_k], float(m["st"]), d0))       # the cut clip's own audio (vocals stem)
+            wsc = src_words(srcs[_k], float(m["st"]), d0)       # the cut clip's own audio (vocals stem)
             rs_, i0_, _ = find_seq(toks(s["dialogue_start_text"]), wsc)
             re_, _, j1_ = find_seq(toks(s.get("dialogue_end_text") or s["dialogue_start_text"]), wsc, last=True, lo=i0_ or 0) if i0_ is not None else (0, None, None)
             _q["anchor"] = {"start": round(rs_, 2), "end": round(re_, 2)}
@@ -1329,7 +1468,7 @@ def build(srcs, song, plan, cat_entry, out_path):
             if m["en"] - m["st"] > dur_ + 0.01: m["en"] = m["st"] + dur_
             d = m["en"] - m["st"]
             # captions strictly from whisper word times of the actual cut clip audio (vocals stem) -> no dub/subtitle offset
-            ws_clip = words_of(vocals(srcs[k], m["st"], d))
+            ws_clip = src_words(srcs[k], m["st"], d)
             tsrc = "vocals"
             caps, n_interp = [], 0
             meth_ = str(m.get("method"))

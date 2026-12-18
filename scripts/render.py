@@ -815,9 +815,15 @@ async def tg_part(blob):
         if plan["song"].get("name"): log("E:song"); raise RuntimeError("song not found")
         entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
     c = await tg_client(); ch = await channels(c)
-    srcs = {}; servers = []
+    srcs = {}; servers = []; src_fps = {}
     for k, mid in ids.items():
         m = await c.get_messages(ch["Raw_Media_Vault"], ids=int(mid))
+        try:
+            import hashlib
+            doc_id = getattr(getattr(m, "document", None), "id", "") or ""
+            src_fps[k] = hashlib.sha1(f"{int(mid)}|{m.file.size}|{doc_id}|{getattr(m.file, 'name', '') or ''}".encode()).hexdigest()[:20]
+        except Exception:
+            pass
         if os.environ.get("FULL_DL") == "1":
             p = os.path.join(WORK, f"src_{k}.bin"); import fastdl; await fastdl.fast_download(c, m, p); srcs[k] = p
         else:   # stream: only the seconds the plan needs are pulled from Telegram (no full movie download)
@@ -828,6 +834,9 @@ async def tg_part(blob):
     log("P:v" if os.environ.get("FULL_DL") == "1" else "P:stream")
     import build2, vault_cache as VC
     build2.CACHE_IN.clear(); build2.CACHE_OUT.clear()
+    build2.SRC_FP.clear()
+    for k, p_ in srcs.items():
+        if k in src_fps: build2.SRC_FP[p_] = src_fps[k]
     try:
         build2.CACHE_IN.update(await asyncio.wait_for(VC.load(c, plan, list(ids.keys())), 90))
     except Exception as e:

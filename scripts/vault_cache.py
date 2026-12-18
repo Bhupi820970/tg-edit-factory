@@ -72,7 +72,7 @@ async def load(c, plan, keys):
             if len(out) == len(want): break
             async for m in c.iter_messages(ch, reply_to=tid, limit=200):
                 fn = getattr(getattr(m, "file", None), "name", None)
-                if fn in want and want[fn] not in out and (m.file.size or 0) < 8 * 2**20:
+                if fn in want and want[fn] not in out and (m.file.size or 0) < 32 * 2**20:
                     b = io.BytesIO(); await c.download_media(m, file=b)
                     d = json.loads(b.getvalue().decode())
                     if isinstance(d, dict) and d.get("v") == VER: out[want[fn]] = d
@@ -113,4 +113,19 @@ def merge(old, new):
            "blocks": {**(o.get("blocks") or {}), **(n.get("blocks") or {})},
            "shots": sorted(set(round(float(x), 2) for x in (o.get("shots") or []) + (n.get("shots") or [])))[-400:],
            "duration": n.get("duration") or o.get("duration")}
+    # BiBi Dec 18: keep saved speech-recognition results and clip ranges for this title.
+    # Speech results belong to one exact source file; if the file changed, only the new file's results are kept.
+    fp_o, fp_n = o.get("src_fp"), n.get("src_fp")
+    if fp_n and fp_o and fp_n != fp_o:
+        voice = dict(n.get("voice") or {})
+        fp = fp_n
+    else:
+        voice = {**(o.get("voice") or {}), **(n.get("voice") or {})}
+        fp = fp_n or fp_o
+    if fp: out["src_fp"] = fp
+    if voice:
+        keys = list(voice)[-1500:]
+        out["voice"] = {kk: voice[kk] for kk in keys}
+    clips = {**(o.get("clips") or {}), **(n.get("clips") or {})}
+    if clips: out["clips"] = clips
     return out
