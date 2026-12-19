@@ -4,7 +4,7 @@
 Tracking = data/state.enc (encrypted): plans[drive_file_id] = {mt: modifiedTime, status, attempts, reason}.
 Plans are data only: parsed + schema-validated, never executed."""
 import time
-import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request, hashlib, uuid, re
+import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request, hashlib, re, io, asyncio
 sys.path.insert(0, os.path.dirname(__file__))
 
 MAX_ATTEMPTS = 3
@@ -83,7 +83,7 @@ def content_dup(state, f, sha):
             return True
     return False
 
-FP_ENV = ("FAILED_PLANS_BOT_TOKEN", "FAILED_PLANS_CHAT_ID", "FAILED_PLANS_TOPIC_TGEF")
+FP_ENV = ("FAILED_PLANS_CHAT_ID", "TG_SESSION", "TG_API_ID", "TG_API_HASH")
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 def fp_configured():
@@ -99,39 +99,63 @@ def failed_caption(name, status, reason, attempts):
     ts = datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
     return f"Failed plan: {name}\nstatus: {status}\nreason: {r}\nattempts: {attempts}\ntime: {ts}"[:1024]
 
-def build_multipart(fields, file_field, filename, data, ctype="application/octet-stream"):
-    b = "----tgef" + uuid.uuid4().hex
-    out = []
-    for k, v in fields.items():
-        out.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode() + str(v).encode("utf-8") + b"\r\n")
-    out.append((f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{_safe_name(filename)}"\r\n'
-                f"Content-Type: {ctype}\r\n\r\n").encode() + data + b"\r\n")
-    out.append(f"--{b}--\r\n".encode())
-    return b"".join(out), f"multipart/form-data; boundary={b}"
+def fp_topic_id():
+    try:
+        t = int(os.environ.get("FAILED_PLANS_TOPIC_TGEF", "").strip() or 0)
+    except ValueError:
+        return None
+    return t if t > 0 else None
+
+async def _fp_entity(c, chat_id):
+    """Resolve the target chat; a fresh session may not know a private supergroup until dialogs are loaded."""
+    try:
+        return await c.get_entity(chat_id)
+    except Exception:
+        pass
+    dialogs = await c.get_dialogs()
+    try:
+        return await c.get_entity(chat_id)
+    except Exception:
+        pass
+    from telethon import utils
+    for d in dialogs or []:
+        ent = getattr(d, "entity", d)
+        try:
+            if utils.get_peer_id(ent) == chat_id: return ent
+        except Exception:
+            continue
+    raise ValueError("failed-plans chat not found")
+
+async def _fp_send(chat_id, topic_id, fname, data, caption):
+    from common import tg_client                       # same Telethon session setup as the rest of this repo
+    c = None
+    try:
+        c = await tg_client()
+        ent = await _fp_entity(c, chat_id)
+        bio = io.BytesIO(data); bio.name = fname
+        await c.send_file(ent, bio, caption=caption, reply_to=topic_id, force_document=True)
+        return True
+    finally:
+        if c is not None:
+            try: await c.disconnect()
+            except Exception: pass
 
 def upload_failed_plan(name, raw_bytes, status, reason, attempts):
-    """Post the failed plan file to the failed-plans forum topic via Bot API. True only if Telegram accepted it.
+    """Post the failed plan file to the failed-plans forum topic with this repo's own Telegram session.
     Missing config -> False (nothing sent, no crash). Logs coded tags only."""
     if not fp_configured():
         log("FP:off"); return False
-    tok, chat, topic = (os.environ[k].strip() for k in FP_ENV)
     try:
+        chat_id = int(os.environ["FAILED_PLANS_CHAT_ID"].strip())
+        topic_id = fp_topic_id()
         data = raw_bytes.encode("utf-8") if isinstance(raw_bytes, str) else (bytes(raw_bytes) if raw_bytes else b"")
-        fname = name or "plan.json"
+        fname = _safe_name(name or "plan.json")
         if not data:
             base = fname.rsplit(".", 1)[0] if "." in fname else fname
             fname = base + "_failed.txt"
             data = failed_caption(name, status, reason, attempts).encode("utf-8")
-            ctype = "text/plain"
-        else:
-            ctype = "application/json" if fname.lower().endswith(".json") else "application/octet-stream"
-        body, ct = build_multipart({"chat_id": chat, "message_thread_id": topic,
-                                    "caption": failed_caption(name, status, reason, attempts)},
-                                   "document", fname, data, ctype)
-        req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/sendDocument", data=body,
-                                     headers={"Content-Type": ct}, method="POST")
-        with urllib.request.urlopen(req, timeout=60) as r:
-            ok = bool(json.load(r).get("ok"))
+        ok = bool(asyncio.run(asyncio.wait_for(
+            _fp_send(chat_id, topic_id, fname, data, failed_caption(name, status, reason, attempts)), 180)))
         log("FP:ok" if ok else "FP:x"); return ok
     except Exception:
         log("FP:x"); return False

@@ -15,7 +15,9 @@ pq.ROOT = TMP
 os.makedirs(os.path.join(TMP, "data"), exist_ok=True)
 pq.push_state = lambda: None
 
-FAKE_ENV = {"FAILED_PLANS_BOT_TOKEN": "T", "FAILED_PLANS_CHAT_ID": "C", "FAILED_PLANS_TOPIC_TGEF": "9"}
+FAKE_ENV = {"FAILED_PLANS_CHAT_ID": "-100123", "FAILED_PLANS_TOPIC_TGEF": "9",
+            "TG_SESSION": "S", "TG_API_ID": "1", "TG_API_HASH": "H"}
+SESSION_KEYS = ("TG_SESSION", "TG_API_ID", "TG_API_HASH")
 
 def state():
     return common.load_enc("data/state.enc", {})
@@ -23,55 +25,100 @@ def state():
 def set_state(st):
     common.save_enc("data/state.enc", st)
 
-class FakeResp(io.BytesIO):
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
+class FakeClient:
+    """Stand-in for the Telethon client: records send_file calls, never touches the network."""
+    def __init__(self, entity_fail_first=False, send_error=False, dialogs=None):
+        self.calls = []; self.disconnected = False; self.dialogs_loaded = 0
+        self.entity_fail_first = entity_fail_first; self.send_error = send_error; self.dialogs = dialogs or []
+    async def get_entity(self, cid):
+        if self.entity_fail_first and self.dialogs_loaded == 0:
+            raise ValueError("Could not find the input entity")
+        return ("ENT", cid)
+    async def get_dialogs(self):
+        self.dialogs_loaded += 1
+        return self.dialogs
+    async def send_file(self, ent, file, caption=None, reply_to=None, force_document=False):
+        if self.send_error: raise RuntimeError("send failed")
+        self.calls.append(dict(ent=ent, name=getattr(file, "name", None), data=file.read(), caption=caption,
+                               reply_to=reply_to, force_document=force_document, is_bio=isinstance(file, io.BytesIO)))
+        return object()
+    async def disconnect(self):
+        self.disconnected = True
 
-class MultipartTests(unittest.TestCase):
-    def test_builder(self):
-        body, ct = pq.build_multipart({"chat_id": "C", "message_thread_id": "9", "caption": "hello"},
-                                      "document", 'a"b.json', b'{"x":1}', "application/json")
-        b = ct.split("boundary=")[1]
-        self.assertTrue(ct.startswith("multipart/form-data; boundary="))
-        self.assertIn(b'name="chat_id"\r\n\r\nC\r\n', body)
-        self.assertIn(b'name="message_thread_id"\r\n\r\n9\r\n', body)
-        self.assertIn(b'name="caption"\r\n\r\nhello\r\n', body)
-        self.assertIn(b'filename="a_b.json"', body)
-        self.assertIn(b'{"x":1}', body)
-        self.assertTrue(body.endswith(f"--{b}--\r\n".encode()))
+def patch_client(fc):
+    async def fake_tg_client():
+        return fc
+    return mock.patch.object(common, "tg_client", fake_tg_client)
 
-    def test_send_document_request(self):
-        seen = {}
-        def fake(req, timeout=0):
-            seen["url_method"] = req.get_method(); seen["body"] = req.data; seen["ct"] = req.get_header("Content-type")
-            seen["is_senddoc"] = req.full_url.endswith("/sendDocument")
-            return FakeResp(json.dumps({"ok": True, "result": {"message_id": 1}}).encode())
-        with mock.patch.dict(os.environ, FAKE_ENV), mock.patch("urllib.request.urlopen", fake):
+class TelethonUploadTests(unittest.TestCase):
+    def test_send_file_to_topic(self):
+        fc = FakeClient()
+        with mock.patch.dict(os.environ, FAKE_ENV), patch_client(fc),                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no HTTP allowed")):
             self.assertTrue(pq.upload_failed_plan("p1.json", '{"a":1}', "failed", "qa", 3))
-        self.assertEqual(seen["url_method"], "POST"); self.assertTrue(seen["is_senddoc"])
-        self.assertIn(b'name="message_thread_id"\r\n\r\n9', seen["body"])
-        self.assertIn(b'filename="p1.json"', seen["body"])
-        self.assertIn(b'{"a":1}', seen["body"])
-        self.assertIn("IST", seen["body"].decode("utf-8", "ignore"))
-        self.assertIn(b"reason: qa", seen["body"])
+        self.assertEqual(len(fc.calls), 1)
+        c = fc.calls[0]
+        self.assertEqual(c["ent"], ("ENT", -100123))
+        self.assertEqual(c["reply_to"], 9)
+        self.assertTrue(c["force_document"]); self.assertTrue(c["is_bio"])
+        self.assertEqual(c["name"], "p1.json")
+        self.assertEqual(c["data"], b'{"a":1}')
+        self.assertIn("IST", c["caption"]); self.assertIn("reason: qa", c["caption"])
+        self.assertTrue(fc.disconnected)
 
     def test_empty_bytes_uploads_txt(self):
-        seen = {}
-        def fake(req, timeout=0):
-            seen["body"] = req.data
-            return FakeResp(b'{"ok": true}')
-        with mock.patch.dict(os.environ, FAKE_ENV), mock.patch("urllib.request.urlopen", fake):
+        fc = FakeClient()
+        with mock.patch.dict(os.environ, FAKE_ENV), patch_client(fc):
             self.assertTrue(pq.upload_failed_plan("p2.json", None, "failed", "fetch", 1))
-        self.assertIn(b'filename="p2_failed.txt"', seen["body"])
+        self.assertEqual(fc.calls[0]["name"], "p2_failed.txt")
+        self.assertIn(b"status: failed", fc.calls[0]["data"])
+
+    def test_topic_unset_or_not_positive(self):
+        for topic in ("", "0", "-3", "abc"):
+            fc = FakeClient()
+            with mock.patch.dict(os.environ, {**FAKE_ENV, "FAILED_PLANS_TOPIC_TGEF": topic}), patch_client(fc):
+                self.assertTrue(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3), topic)
+            self.assertIsNone(fc.calls[0]["reply_to"], topic)
 
     def test_missing_env_no_crash(self):
-        env = {k: "" for k in FAKE_ENV}
-        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+        for k in ("FAILED_PLANS_CHAT_ID",) + SESSION_KEYS:
+            fc = FakeClient()
+            with mock.patch.dict(os.environ, {**FAKE_ENV, k: ""}), patch_client(fc):
+                self.assertFalse(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3), k)
+            self.assertEqual(fc.calls, [], k)
+
+    def test_send_error_returns_false_and_disconnects(self):
+        fc = FakeClient(send_error=True)
+        with mock.patch.dict(os.environ, FAKE_ENV), patch_client(fc):
+            self.assertFalse(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3))
+        self.assertTrue(fc.disconnected)
+
+    def test_client_error_returns_false(self):
+        async def boom(): raise RuntimeError("tg not authorized")
+        with mock.patch.dict(os.environ, FAKE_ENV), mock.patch.object(common, "tg_client", boom):
             self.assertFalse(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3))
 
-    def test_network_error_returns_false(self):
-        with mock.patch.dict(os.environ, FAKE_ENV), mock.patch("urllib.request.urlopen", side_effect=OSError("x")):
-            self.assertFalse(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3))
+    def test_entity_resolved_after_loading_dialogs(self):
+        fc = FakeClient(entity_fail_first=True)
+        with mock.patch.dict(os.environ, FAKE_ENV), patch_client(fc):
+            self.assertTrue(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3))
+        self.assertEqual(fc.dialogs_loaded, 1)
+        self.assertEqual(fc.calls[0]["ent"], ("ENT", -100123))
+
+    def test_entity_matched_by_id_in_dialogs(self):
+        try:
+            from telethon import utils
+            from telethon.tl import types
+        except ImportError:
+            self.skipTest("telethon not installed")
+        ch = types.Channel(id=123, title="x", photo=types.ChatPhotoEmpty(), date=None, megagroup=True, access_hash=5)
+        self.assertEqual(utils.get_peer_id(ch), -1000000000123)
+        class D: entity = ch
+        class NeverClient(FakeClient):
+            async def get_entity(self, cid): raise ValueError("unknown")
+        fc = NeverClient(dialogs=[D()])
+        with mock.patch.dict(os.environ, {**FAKE_ENV, "FAILED_PLANS_CHAT_ID": "-1000000000123"}), patch_client(fc):
+            self.assertTrue(pq.upload_failed_plan("p.json", "{}", "failed", "qa", 3))
+        self.assertIs(fc.calls[0]["ent"], ch)
 
 class FpSentTests(unittest.TestCase):
     def test_upload_once_and_retry_only_upload(self):
