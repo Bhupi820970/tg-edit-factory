@@ -382,25 +382,51 @@ def _align_model():
 def forced_align(arr, text):
     """BiBi Dec 19: line up the planned words with the clip's own audio and return each word's time and
     how well the audio supports it. Whisper's transcription can miss words under music or battle sound,
-    but this alignment still measures whether the planned words are spoken there."""
+    but this alignment still measures whether the planned words are spoken there.
+    BiBi Dec 19 (sync fix): whisper aligns at most ~29 s in one pass; longer audio used to be silently
+    truncated, so words past 29 s never got a time. Long audio is now aligned in 29 s chunks with a
+    2 s overlap and each text word keeps the chunk where the audio supports it best."""
     from faster_whisper.tokenizer import Tokenizer
     from faster_whisper.audio import pad_or_trim
     a = np.asarray(arr, dtype=np.float32)
     if len(a) < 16000 // 2 or not str(text).strip(): return []
-    a = a[:16000 * 29]
     model = _align_model()
     tok = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language="en")
-    feats = pad_or_trim(model.feature_extractor(a))
-    enc = model.encode(feats)
-    n_frames = min(int(len(a) / 16000 * 100), 3000)
     tokens = tok.encode(" " + str(text).strip())
-    al = model.find_alignment(tok, [tokens], enc, n_frames)[0]
+    chunk = 16000 * 29            # one alignment pass window
+    step = 16000 * 27             # 2 s overlap between chunks
+    n = len(a)
+    spans = []
+    s0 = 0
+    while True:
+        spans.append((s0, min(n, s0 + chunk)))
+        if s0 + chunk >= n: break
+        s0 += step
+        if s0 >= n: break
+    chunk_res = []
+    for t0, t1 in spans:
+        sub = np.ascontiguousarray(a[t0:t1])
+        feats = pad_or_trim(model.feature_extractor(sub))
+        enc = model.encode(feats)
+        n_frames = min(int(len(sub) / 16000 * 100), 3000)
+        al = model.find_alignment(tok, [tokens], enc, n_frames)[0]
+        chunk_res.append((t0, al))
+    n_words = len(chunk_res[0][1]) if chunk_res else 0
+    best = [None] * n_words          # per text word: (probability, start, end, raw) of the best-supporting chunk
+    for t0, al in chunk_res:
+        for i, w in enumerate(al):
+            if i >= n_words: break
+            raw = str(w["word"]).strip()
+            if not any(c.isalnum() for c in raw): continue
+            p = float(w["probability"])
+            if best[i] is None or p > best[i][0]:
+                best[i] = (p, t0 + float(w["start"]), t0 + float(w["end"]), raw)
     out = []
-    for w in al:
-        raw = str(w["word"]).strip()
-        if any(c.isalnum() for c in raw):
-            x = W(norm(raw).replace(" ", "")); x.raw = raw
-            out.append((float(w["start"]), float(w["end"]), x, float(w["probability"])))
+    for e in best:
+        if e is None: continue
+        p, a_, b_, raw = e
+        x = W(norm(raw).replace(" ", "")); x.raw = raw
+        out.append((a_, b_, x, p))
     return out
 
 def align_confidence(words):
@@ -416,6 +442,10 @@ def align_confidence(words):
     return frac, med
 
 ALIGN_FRAC_MIN, ALIGN_MED_MIN = 0.5, 0.3
+# BiBi Dec 19 (sync fix): alignment is only allowed to REPLACE caption times that already come from
+# words heard in the clip when the audio clearly supports the caption words. The old loose gate
+# (0.5 / 0.3) let weak alignments push captions several hundred ms off the speech.
+ALIGN_FRAC_OVERRIDE, ALIGN_MED_OVERRIDE = 0.7, 0.5
 
 def _fix_align_times(words):
     """Alignment can stretch a word backwards over silence before it. Keep such a word next to its end,
@@ -492,7 +522,9 @@ def alignment_find(src, text, centers, win, pad, cap):
             if str(w1) == str(w2):
                 diffs.append(abs((t0 + b1) - (t1 + b2)))
                 break
-    if not diffs or statistics.median(diffs) > 0.6:
+    # BiBi Dec 19 (sync fix): the two passes used to be allowed to disagree by up to 0.6 s (median),
+    # which built a visible early/late wobble straight into these clips. Agreement is now 0.3 s.
+    if not diffs or statistics.median(diffs) > 0.3:
         return None
     use_t, use = (t1, fixed2)
     first = use[0][0]; last = max(w[1] for w in use)
@@ -1724,10 +1756,12 @@ def build(srcs, song, plan, cat_entry, out_path):
                     caps = al_caps; n_interp = 0; tsrc = "forced_alignment"
                     ws_clip = [(a_, b_, w_) for a_, b_, w_ in al_caps]
                     log("CAP:align")
-            if meth_ != "forced_alignment" and cap_txt and d <= 29.0:
+            if meth_ != "forced_alignment" and cap_txt and d <= 90.0:
                 # BiBi Dec 19: for every dialogue clip, line the caption words up with this clip's own audio.
-                # Use those times only when the audio supports the caption words, so captions stay on the speech
-                # in later videos too. Otherwise keep the caption times found above from words heard in the clip.
+                # BiBi Dec 19 (sync fix): only a clearly supported alignment (0.7 frac / 0.5 median, see
+                # ALIGN_FRAC_OVERRIDE) may replace the caption times found above from words heard in the
+                # clip; a weak one is ignored. Clips longer than the 29 s single-pass limit are aligned
+                # in chunks inside forced_align, so the d <= 29 cap is gone.
                 try:
                     _atxt = " ".join(str(w) for w in cap_txt)
                     _abest = None
@@ -1735,9 +1769,9 @@ def build(srcs, song, plan, cat_entry, out_path):
                         _arr = vocals(srcs[k], m["st"], d) if _kind == "vox" else pcm(srcs[k], m["st"], d)
                         _aw = forced_align(_arr, _atxt)
                         _af, _am = align_confidence(_aw)
-                        if _af >= ALIGN_FRAC_MIN and _am >= ALIGN_MED_MIN and (_abest is None or _af + _am > _abest[0]):
+                        if _af >= ALIGN_FRAC_OVERRIDE and _am >= ALIGN_MED_OVERRIDE and (_abest is None or _af + _am > _abest[0]):
                             _abest = (_af + _am, _aw)
-                        if _kind == "vox" and _af >= 0.7 and _am >= 0.5: break
+                        if _kind == "vox" and _af >= ALIGN_FRAC_OVERRIDE and _am >= ALIGN_MED_OVERRIDE: break
                     if _abest is not None:
                         _afx = _fix_align_times(_abest[1])
                         _ac = [(max(0.0, a_), min(d, max(b_, a_ + 0.08)), getattr(w_, "raw", "") or str(w_))
@@ -1756,17 +1790,15 @@ def build(srcs, song, plan, cat_entry, out_path):
             caps = speech_only(caps, ws_clip)
             try: caps = snap_onsets(caps, vocals(srcs[k], m["st"], d))
             except Exception as e: note(stage="snap", err=type(e).__name__)
-            if tsrc != "forced_alignment":
-                caps = resync(srcs[k], m["st"], d, caps)
+            # BiBi Dec 19 (sync fix): forced-alignment caption times now go through the same second
+            # transcription pass + drift fix as every other clip. resync/realign_if_drift only move
+            # words the audio clearly places elsewhere and only keep a change that improves the
+            # measured offset, so confirmed times survive when the independent pass agrees with them.
+            caps = resync(srcs[k], m["st"], d, caps)
             caps = dedupe_consecutive_caps(caps)
             caps = mono(caps, d)
             qb[s["order"]]["caption_timing"] = tsrc
-            if tsrc == "forced_alignment":
-                # caption times already come from lining the words up with this clip's audio; a second
-                # speech-recognition pass that missed these words must not move them
-                med, nm, sync_fixed = None, 0, False
-            else:
-                caps, med, nm, sync_fixed = realign_if_drift(srcs[k], m["st"], d, caps)
+            caps, med, nm, sync_fixed = realign_if_drift(srcs[k], m["st"], d, caps)
             QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc, "fixed": sync_fixed})
             # tighten dead gaps (> GAP_MAX s) between two lines: the clip is cut into speech runs played back to back
             runs_, cur_ = [], None
@@ -2065,6 +2097,14 @@ def build(srcs, song, plan, cat_entry, out_path):
     words = drop_repeated_phrases(words)
     QA["caption_repeat_count"] = count_repeated_phrases(words)
     QA["checks"]["lipsync"] = {"blocks": len(QA["sync"]), "fixed": sum(1 for x in QA["sync"] if x.get("fixed"))}
+    # BiBi Dec 19 (sync fix): median caption-vs-speech offset per caption-timing source. The encrypted
+    # QA report now shows which timing path drifts in future renders (was invisible before).
+    _by_src = {}
+    for _row in QA["sync"]:
+        if _row.get("median_ms") is not None:
+            _by_src.setdefault(str(_row.get("timing")), []).append(float(_row["median_ms"]))
+    QA["sync_by_timing"] = {k_: round(statistics.median(v_), 1) for k_, v_ in sorted(_by_src.items())}
+    if any(v_ > 250 for v_ in QA["sync_by_timing"].values()): log("SY:warn")
     if (plan.get("caption") or {}).get("style", "serif_keyword_glow") == "serif_keyword_glow" and not L["full"]:
         try:
             import kw_caps as KW
