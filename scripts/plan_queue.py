@@ -4,7 +4,7 @@
 Tracking = data/state.enc (encrypted): plans[drive_file_id] = {mt: modifiedTime, status, attempts, reason}.
 Plans are data only: parsed + schema-validated, never executed."""
 import time
-import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request
+import os, sys, json, time, fnmatch, datetime, subprocess, urllib.request, hashlib, uuid, re
 sys.path.insert(0, os.path.dirname(__file__))
 
 MAX_ATTEMPTS = 3
@@ -66,6 +66,134 @@ def attempts_for(state, f, retry_failed=False):
     if retry_failed and (e.get("status") == "invalid" or (e.get("status") == "failed" and e.get("reason") in ("fetch", "cap", "render"))): return 0
     return e.get("attempts", 0)
 
+# ---------------- content fingerprint + failed-plan log ----------------
+HASH_STATUSES = ("done", "dup", "failed", "invalid")
+
+def sha_of(raw):
+    if raw is None: return None
+    b = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+    return hashlib.sha256(b).hexdigest()
+
+def content_dup(state, f, sha):
+    """Another Drive id with the same file name AND the same bytes that already ended as done/dup/failed/invalid."""
+    if not sha: return False
+    for oid, e in state.get("plans", {}).items():
+        if oid == f["id"]: continue
+        if e.get("sha256") == sha and e.get("name") == f.get("name") and e.get("status") in HASH_STATUSES:
+            return True
+    return False
+
+FP_ENV = ("FAILED_PLANS_BOT_TOKEN", "FAILED_PLANS_CHAT_ID", "FAILED_PLANS_TOPIC_TGEF")
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+def fp_configured():
+    return all(os.environ.get(k, "").strip() for k in FP_ENV)
+
+def _safe_name(name):
+    n = re.sub(r'[\\/\r\n"]+', "_", str(name or "plan")).strip() or "plan"
+    return n[:150]
+
+def failed_caption(name, status, reason, attempts):
+    why = WHY_MSG.get(reason or "", "")
+    r = f"{reason} ({why})" if (reason and why) else (reason or why or "-")
+    ts = datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+    return f"Failed plan: {name}\nstatus: {status}\nreason: {r}\nattempts: {attempts}\ntime: {ts}"[:1024]
+
+def build_multipart(fields, file_field, filename, data, ctype="application/octet-stream"):
+    b = "----tgef" + uuid.uuid4().hex
+    out = []
+    for k, v in fields.items():
+        out.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode() + str(v).encode("utf-8") + b"\r\n")
+    out.append((f'--{b}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{_safe_name(filename)}"\r\n'
+                f"Content-Type: {ctype}\r\n\r\n").encode() + data + b"\r\n")
+    out.append(f"--{b}--\r\n".encode())
+    return b"".join(out), f"multipart/form-data; boundary={b}"
+
+def upload_failed_plan(name, raw_bytes, status, reason, attempts):
+    """Post the failed plan file to the failed-plans forum topic via Bot API. True only if Telegram accepted it.
+    Missing config -> False (nothing sent, no crash). Logs coded tags only."""
+    if not fp_configured():
+        log("FP:off"); return False
+    tok, chat, topic = (os.environ[k].strip() for k in FP_ENV)
+    try:
+        data = raw_bytes.encode("utf-8") if isinstance(raw_bytes, str) else (bytes(raw_bytes) if raw_bytes else b"")
+        fname = name or "plan.json"
+        if not data:
+            base = fname.rsplit(".", 1)[0] if "." in fname else fname
+            fname = base + "_failed.txt"
+            data = failed_caption(name, status, reason, attempts).encode("utf-8")
+            ctype = "text/plain"
+        else:
+            ctype = "application/json" if fname.lower().endswith(".json") else "application/octet-stream"
+        body, ct = build_multipart({"chat_id": chat, "message_thread_id": topic,
+                                    "caption": failed_caption(name, status, reason, attempts)},
+                                   "document", fname, data, ctype)
+        req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/sendDocument", data=body,
+                                     headers={"Content-Type": ct}, method="POST")
+        with urllib.request.urlopen(req, timeout=60) as r:
+            ok = bool(json.load(r).get("ok"))
+        log("FP:ok" if ok else "FP:x"); return ok
+    except Exception:
+        log("FP:x"); return False
+
+def mark_final_failure(fid, name, raw, status, reason, attempts=None):
+    """Record a final failure (+fingerprint) and try the one-time upload; fp_sent only when Telegram accepted it."""
+    kw = {"status": status, "reason": reason, "name": name}
+    sha = sha_of(raw)
+    if sha: kw["sha256"] = sha
+    if attempts is not None: kw["attempts"] = attempts
+    prev = failed_entry(fid)
+    if prev.get("fp_sent"):
+        kw.update(fp_pending=False)                  # already posted once (manual retry failed again) -> never post twice
+    else:
+        kw.update(fp_pending=True, fp_v=int(prev.get("fp_v", 0)) + 1)
+    mark(fid, **kw)
+    try_failed_upload(fid, raw)
+
+def failed_entry(fid):
+    from common import load_enc
+    return dict(load_enc("data/state.enc", {}).get("plans", {}).get(fid, {}))
+
+def try_failed_upload(fid, raw=None, d=None, f=None):
+    from common import load_enc
+    e = load_enc("data/state.enc", {}).get("plans", {}).get(fid, {})
+    if e.get("fp_sent") or not e.get("fp_pending"): return
+    if not fp_configured(): log("FP:off"); return
+    if raw is None and d is not None and f is not None:
+        try: raw = read_text(d, f)
+        except Exception: raw = None
+    if upload_failed_plan(e.get("name") or (f or {}).get("name") or "plan.json", raw,
+                          e.get("status"), e.get("reason"), e.get("attempts", 0)):
+        cur = failed_entry(fid)
+        if cur.get("fp_v") == e.get("fp_v"):
+            mark(fid, fp_sent=True, fp_pending=False)
+        else:
+            log("FP:stale")                          # a newer failure was recorded meanwhile -> post that one next run
+
+def sweep_failed_uploads(d, files):
+    """Flip 'running' entries that used all attempts to failed; retry ONLY the upload for final failures not yet posted."""
+    from common import load_enc
+    plans = load_enc("data/state.enc", {}).get("plans", {})
+    byid = {f["id"]: f for f in (files or [])}
+    for fid, e in list(plans.items()):
+        if e.get("status") == "running" and e.get("attempts", 0) >= MAX_ATTEMPTS:
+            kw = {"status": "failed", "reason": e.get("reason") or "interrupted"}
+            if fid in byid: kw.setdefault("name", byid[fid]["name"])
+            if not e.get("fp_sent"): kw["fp_pending"] = True
+            mark(fid, **kw); log("Q:stuck->failed")
+    plans = load_enc("data/state.enc", {}).get("plans", {})
+    todo = [fid for fid, e in plans.items() if e.get("fp_pending") and not e.get("fp_sent")]
+    if not todo: return
+    if not fp_configured(): log("FP:off"); return
+    for fid in todo:
+        try_failed_upload(fid, None, d, byid.get(fid))
+    push_state()
+
+def pending_failed_uploads(state):
+    plans = state.get("plans", {})
+    if any(e.get("fp_pending") and not e.get("fp_sent") for e in plans.values()): return True
+    return any(e.get("status") == "running" and e.get("attempts", 0) >= MAX_ATTEMPTS for e in plans.values())
+
 # ---------------- Drive ----------------
 def list_drive():
     sa, folder = os.environ.get("GDRIVE_SA_JSON"), os.environ.get("EDITPLANS_FOLDER_ID")
@@ -93,6 +221,20 @@ def read_text(d, f):
     return d.files().get_media(fileId=f["id"], supportsAllDrives=True).execute().decode("utf-8", "ignore")
 
 # ---------------- check ----------------
+QUEUED_STALE_SEC = 2 * 3600    # a run still 'queued' after 2 h never got a runner (zombie) -> does not count as busy
+
+def _run_age_sec(x, now=None):
+    try:
+        t = datetime.datetime.fromisoformat(str(x.get("created_at", "")).replace("Z", "+00:00"))
+        return (now if now is not None else time.time()) - t.timestamp()
+    except Exception:
+        return 0.0                                     # unknown age -> treat as recent (busy)
+
+def run_counts_busy(x, me, status, now=None):
+    if str(x.get("id")) == str(me): return False
+    if status == "queued" and _run_age_sec(x, now) > QUEUED_STALE_SEC: return False
+    return True
+
 def other_active_runs():
     repo, tok, me = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", ""), str(os.environ.get("GITHUB_RUN_ID", ""))
     n = 0
@@ -100,7 +242,7 @@ def other_active_runs():
         req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?status={st}&per_page=50",
                                      headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "tgef"})
         with urllib.request.urlopen(req, timeout=20) as r:
-            n += sum(1 for x in json.load(r).get("workflow_runs", []) if str(x["id"]) != me)
+            n += sum(1 for x in json.load(r).get("workflow_runs", []) if run_counts_busy(x, me, st))
     return n
 
 def set_output(v):
@@ -125,8 +267,10 @@ def check():
     if files is None: return set_output(0)
     state = migrate(state, files)
     todo = unprocessed(state, files, retry_failed=retry_failed)
+    pend = pending_failed_uploads(state)
+    if pend: log("Q:fp_pending")
     log(f"Q:todo={len(todo)}")
-    set_output(1 if todo else 0)
+    set_output(1 if (todo or pend) else 0)
 
 # ---------------- run ----------------
 def git(*a):
@@ -295,6 +439,7 @@ def run():
         if files is None: return 0
         st = load_enc("data/state.enc", {}); st = migrate(st, files); save_enc("data/state.enc", st)
         tried = set(); t_start = time.time(); fail_notes = []
+        sweep_failed_uploads(d, files)
         while not halted:
             if n and int(os.environ.get("MAX_ITEMS") or 0) and n >= int(os.environ.get("MAX_ITEMS")):
                 log("Q:max"); break
@@ -310,28 +455,32 @@ def run():
                 if not todo: break
             f = todo[0]; tried.add((f["id"], f["mt"])); n += 1
             att = attempts_for(st, f, retry_failed=retry_failed) + 1
-            mark(f["id"], mt=f["mt"], status="running", attempts=att); push_state()
+            mark(f["id"], mt=f["mt"], status="running", attempts=att, name=f["name"]); push_state()
             log(f"Q:{n}:start a{att}")
             raw, rerr = None, None
             for _try in range(4):                      # network hiccup (broken pipe / SSL EOF) is not a bad plan
                 try: raw = read_text(d, f); break
                 except Exception as e: rerr = e; time.sleep(5 * (_try + 1))
             if raw is None:
-                mark(f["id"], status="failed", reason="fetch"); note(stage="queue", file=f["name"], read_error=str(rerr)[:300])
+                mark_final_failure(f["id"], f["name"], None, "failed", "fetch"); note(stage="queue", file=f["name"], read_error=str(rerr)[:300])
                 summary["failed"] += 1; fail_notes.append(f"{f['name']} (Drive read)"); log(f"Q:{n}:readfail"); push_state(); continue
             try:
                 plan = extract_json(raw)
                 plan = validate(plan)
             except Exception as e:
-                mark(f["id"], status="invalid", reason="schema"); note(stage="queue", file=f["name"], invalid=str(e)[:300])
+                mark_final_failure(f["id"], f["name"], raw, "invalid", "schema"); note(stage="queue", file=f["name"], invalid=str(e)[:300])
                 summary["invalid"] += 1; fail_notes.append(f"{f['name']} (bad JSON)"); log(f"Q:{n}:invalid"); push_state(); continue
+            sha = sha_of(raw)
+            mark(f["id"], sha256=sha, name=f["name"])
+            if not os.environ.get("ONLY_NAME") and content_dup(load_enc("data/state.enc", {}), f, sha):
+                mark(f["id"], status="dup", reason="same_content"); summary["dup"] += 1; log(f"Q:{n}:dup:content"); push_state(); continue
             if not os.environ.get("ONLY_NAME") and is_duplicate(plan, load_enc("data/history.enc", {})):
                 mark(f["id"], status="dup", reason="history"); summary["dup"] += 1; log(f"Q:{n}:dup"); push_state(); continue
             plan.setdefault("date", datetime.date.today().isoformat())
             note(stage="queue", n=n, title=plan["title"])
             ok, why, auth, cap = process(plan, f["id"], n)
             if ok:
-                mark(f["id"], status="done", reason=""); summary["done"] += 1; log(f"Q:{n}:done")
+                mark(f["id"], status="done", reason="", sha256=sha, name=f["name"], fp_pending=False); summary["done"] += 1; log(f"Q:{n}:done")
             elif auth:                                 # not the plan's fault: don't burn an attempt, stop, back off
                 mark(f["id"], status="retry", attempts=att - 1, reason="auth")
                 st = load_enc("data/state.enc", {}); st["auth_fail"] = int(time.time()); save_enc("data/state.enc", st)
@@ -342,7 +491,8 @@ def run():
                 log(f"Q:{n}:cap"); halted = True
             else:
                 final = att >= MAX_ATTEMPTS
-                mark(f["id"], status="failed" if final else "retry", reason=why)
+                if final: mark_final_failure(f["id"], f["name"], raw, "failed", why)
+                else: mark(f["id"], status="retry", reason=why)
                 summary["failed"] += final; log(f"Q:{n}:fail:{why}:a{att}")
                 tell_fail(plan, why)
                 if final: fail_notes.append(f"{f['name']} ({why})")

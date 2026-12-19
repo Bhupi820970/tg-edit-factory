@@ -108,6 +108,9 @@ jobs:
           RETRY_FAILED: ${{ inputs.retry_failed }}
           MAX_ITEMS: ${{ inputs.max_items }}
           ONLY_NAME: ${{ inputs.only_name }}
+          FAILED_PLANS_CHAT_ID: ${{ secrets.FAILED_PLANS_CHAT_ID }}
+          FAILED_PLANS_TOPIC_TGEF: ${{ secrets.FAILED_PLANS_TOPIC_TGEF }}
+          FAILED_PLANS_BOT_TOKEN: ${{ secrets.FAILED_PLANS_BOT_TOKEN }}
           PLAN_RUN: "1"
         run: nice -n 5 python -u scripts/plan_queue.py run
       - name: Save state + wipe
