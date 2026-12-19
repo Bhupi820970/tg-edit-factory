@@ -420,7 +420,8 @@ def forced_align(arr, text):
             if not any(c.isalnum() for c in raw): continue
             p = float(w["probability"])
             if best[i] is None or p > best[i][0]:
-                best[i] = (p, t0 + float(w["start"]), t0 + float(w["end"]), raw)
+                t0_sec = t0 / 16000.0
+                best[i] = (p, t0_sec + float(w["start"]), t0_sec + float(w["end"]), raw)
     out = []
     for e in best:
         if e is None: continue
