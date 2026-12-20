@@ -1209,6 +1209,7 @@ def _fx_segment(src, start, dur, sw, sh, L, grade, sharp, out, slow, zoom, fx, t
     out_len = dur + tail
     src_len = out_len * slow + 0.05
     rect = content_rect(src, start, src_len, sw, sh); cw, ch, cx, cy = rect
+    grade = grade + auto_lift(src, start, src_len, f"crop={cw}:{ch}:{cx}:{cy}{grade}")
     base = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
             f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0")
     N = max(1, int(round(out_len * FPS)))
@@ -1245,13 +1246,14 @@ def _box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag
         sm = [(t, ff) for t, ff in samples if a <= t < b]
         D = max(0.4, b - a)
         post = ""
+        g_shot = grade + auto_lift(src, start + a, b - a, f"crop={cw}:{ch}:{cx}:{cy}{grade}")
         if push: post += f"scale=w='trunc(iw*(1+0.05*t/{D:.2f})/2)*2':h='trunc(ih*(1+0.05*t/{D:.2f})/2)*2':eval=frame,crop={bw}:{bh},"
         if ramp: post += f"setpts='{D:.3f}*pow(T/{D:.3f},0.6)/TB',"
         if mode == "zoom_crop":
             sc = bh / ch; cws = cw * sc
             kf, tracked = track_x(samples, a, b, sc, cws)
             xe = x_expr(kf)
-            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale=-2:{bh}:flags=bicubic,crop={bw}:{bh}:x='{xe}':y=0:exact=1,setsar=1{grade},"
+            vf = (f"crop={cw}:{ch}:{cx}:{cy},scale=-2:{bh}:flags=bicubic,crop={bw}:{bh}:x='{xe}':y=0:exact=1,setsar=1{g_shot},"
                   f"unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
             fs = []; cut_n = 0; mapped = []
             for t, ff in sm:
@@ -1266,7 +1268,7 @@ def _box_segment(src, start, dur, sw, sh, mode, focus, L, grade, sharp, out, tag
         else:
             sc = max(bw / cw, bh / ch)
             vf = (f"crop={cw}:{ch}:{cx}:{cy},scale={bw}:{bh}:flags=lanczos:force_original_aspect_ratio=decrease,"
-                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{grade},unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
+                  f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{g_shot},unsharp=5:5:{sharp:.2f}:5:5:0.0,{post}fps={FPS},format=yuv420p")
             mapped = [(t, [(f[0] * sc, f[1] * sc, f[2] * sc, f[3] * sc) for f in ff]) for t, ff in sm]
             info.append({"t0": a, "t1": b, "x": 0, "w": bw, "kind": "landscape", "faces": sum(len(ff) for _, ff in sm), "cut_faces": 0,
                          "map": (0, 1.0, 0, 0), "samples": mapped})
@@ -1300,12 +1302,43 @@ def _recolor(path, cap):
     txt = re.sub(r"^(Style: [^,]+,[^,]+,\d+,[^,]+,[^,]+,[^,]+,[^,]+,)0,", r"\g<1>-1,", txt, flags=re.M)
     open(path, "w").write(txt)
 
+def srt_caps_for_cut(L, st, d, heard, tag, origin):
+    """BiBi Dec 20: caption words = the English subtitle's own words whenever a real subtitle exists (speech
+    recognition only times them; unheard subtitle lines keep their own cue time, so no spoken line is dropped).
+    -> clip-relative caps, or None (no real subtitle / no subtitle words in this cut / subtitle not this audio)."""
+    if not L or origin not in ("embedded", "opensubtitles"):
+        return None
+    try:
+        import srt_caps as SC
+        new, inf = SC.srt_caption(L, st, d, heard)
+    except Exception as e:
+        note(stage="srt_caps", err=f"{type(e).__name__}: {str(e)[:200]}"); return None
+    QA.setdefault("srt_caps", []).append({"block": tag, **inf})
+    if not new:
+        return None
+    log("CAP:srt")
+    return mono(new, d)
+
+
+def auto_lift(src, start, dur, vf_pre):
+    """BiBi Dec 20: extra filter that brightens a dark/muddy shot (measured after crop + grade), '' for normal shots."""
+    try:
+        import auto_light as AL
+        y = AL.mean_luma(src, start, dur, vf_pre)
+        f = AL.dark_lift(y) if y is not None else ""
+        if f:
+            QA.setdefault("auto_light", []).append({"t": round(float(start), 2), "y": round(y, 1), "filter": f.strip(",")}); log("AL:lift")
+        return f
+    except Exception as e:
+        note(stage="auto_light", err=type(e).__name__); return ""
+
+
 def _center_place(tw, th, lay, faces, locked=None):
     """captions centred, in the LOWER part of the picture (BiBi rule): lowest slot first, never over a face"""
     import dialogue_caps as D
     px, py, pw, ph = (int(lay[k]) for k in ("plate_x", "plate_y", "plate_w", "plate_h"))
     tw = min(tw, pw - 20)
-    cands = ([locked["cy"]] if locked and locked.get("cy") is not None else []) + [py + ph * q for q in (0.92, 0.75, 0.55, 0.35)]
+    cands = [py + ph * 0.92]     # BiBi Dec 20: bottom band only, never moved up onto faces
     best = None
     for cy in cands:
         box = (int(px + (pw - tw) / 2), int(min(max(cy - th / 2, py), py + ph - th)), int(tw), int(th))
@@ -1599,12 +1632,31 @@ def build(srcs, song, plan, cat_entry, out_path):
             # BiBi Dec 18: Endgame reused cached subtitles (VC:subs). Subtitles inside the file itself come first.
             if emb:
                 subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
+                sub_origin[k] = R.SUB_ORIGIN.get(srcs[k], "embedded")
             elif cs:
                 subs[k] = [(float(a), float(b), str(t)) for a, b, t in cs]; log("VC:subs")
+                sub_origin[k] = (CACHE_IN.get(k) or {}).get("subs_origin") or "cache"
             else:
                 subs[k] = R.get_subs(srcs[k], infos[k][0], plan, k)
-            if subs[k]: _co(k)["subs"] = [[round(a, 3), round(b, 3), t] for a, b, t in subs[k]]
+                sub_origin[k] = R.SUB_ORIGIN.get(srcs[k], "none")
+            if subs[k]:
+                _co(k)["subs"] = [[round(a, 3), round(b, 3), t] for a, b, t in subs[k]]
+                if sub_origin.get(k) not in (None, "cache"): _co(k)["subs_origin"] = sub_origin[k]
         return subs[k]
+    sub_origin, real_subs_ = {}, {}
+    def real_subs(k):
+        """(cues, origin) of a REAL English subtitle for caption words (never speech-recognition text)."""
+        if k not in real_subs_:
+            L_ = subs_of(k); o_ = sub_origin.get(k)
+            if o_ == "cache":     # saved before the origin was recorded: look again (embedded / download only)
+                try:
+                    L2_ = R.get_subs(srcs[k], infos[k][0], plan, k, allow_whisper=False)
+                    o_ = R.SUB_ORIGIN.get(srcs[k], "none")
+                    if L2_: L_ = L2_
+                except Exception as e:
+                    note(stage="real_subs", err=type(e).__name__); o_ = "none"
+            real_subs_[k] = (L_, o_)
+        return real_subs_[k]
     grade = grade_of(plan.get("grade"))   # punchy cinematic by default (BiBi Dec 17)
     QA["grade"] = plan.get("grade") or "punchy_cinematic"
     sharp = min(1.5, max(0.0, float(plan.get("sharpen", 0.6))))
@@ -2034,6 +2086,12 @@ def build(srcs, song, plan, cat_entry, out_path):
             caps, med, nm, sync_fixed, ref_bias = realign_if_drift(srcs[k], m["st"], d, caps)
             QA["sync"].append({"block": s["order"], "median_ms": med, "n": nm, "interp": n_interp, "words": len(caps), "timing": tsrc,
                                "fixed": sync_fixed, "ref_bias_ms": ref_bias})
+            # BiBi Dec 20: the words on screen are the subtitle's exact words (never misheard ones), timed by the
+            # synced captions / heard words above; subtitle lines nobody heard still get their caption.
+            _Lr, _or = real_subs(k)
+            _sc = srt_caps_for_cut(_Lr, m["st"], d, caps if caps else ws_clip, s["order"], _or)
+            if _sc:
+                caps = _sc; qb[s["order"]]["caption_text"] = "subtitle"
             # tighten dead gaps (> GAP_MAX s) between two lines: the clip is cut into speech runs played back to back
             runs_, cur_ = [], None
             for a, b, _w in sorted(caps):
@@ -2462,6 +2520,24 @@ def build_exact(srcs, song, plan, cat_entry, out_path, cuts):
             if cand is not None and str(cand) in srcs: return str(cand)
         return "main" if "main" in srcs else next(iter(srcs))
 
+    xsubs = {}
+    def real_subs_x(k):
+        """(cues, origin) of a real English subtitle for this source (embedded, saved, or downloaded)."""
+        if k not in xsubs:
+            cin = CACHE_IN.get(k) or {}
+            if cin.get("subs") and cin.get("subs_origin") in ("embedded", "opensubtitles"):
+                xsubs[k] = ([(float(a), float(b), str(t_)) for a, b, t_ in cin["subs"]], cin["subs_origin"])
+            else:
+                try:
+                    L_ = R.get_subs(srcs[k], infos[k][0], plan, k, allow_whisper=False)
+                    o_ = R.SUB_ORIGIN.get(srcs[k], "none")
+                except Exception as e:
+                    note(stage="exact_subs", err=type(e).__name__); L_, o_ = [], "none"
+                xsubs[k] = (L_, o_)
+                if L_ and o_ in ("embedded", "opensubtitles"):
+                    _co(k)["subs"] = [[round(a, 3), round(b, 3), t_] for a, b, t_ in L_]; _co(k)["subs_origin"] = o_
+        return xsubs[k]
+
     segs, words, shots_tl, faces_tl, spans = [], [], [], [], []
     tpos = 0.0
     for i, c in enumerate(cuts):
@@ -2479,7 +2555,14 @@ def build_exact(srcs, song, plan, cat_entry, out_path, cuts):
         if c["kind"] == "dialogue":
             try: caps = [(a, b, getattr(w_, "raw", "") or str(w_)) for a, b, w_ in src_words(src, c["st"], d) if -0.05 <= a < d - 0.05]
             except Exception as e: note(stage="exact_caps", err=type(e).__name__)
+            if not caps:     # quiet voice: listen again without the voice-activity filter
+                try: caps = [(a, b, getattr(w_, "raw", "") or str(w_)) for a, b, w_ in src_words(src, c["st"], d, vad=False) if -0.05 <= a < d - 0.05]
+                except Exception as e: note(stage="exact_caps_retry", err=type(e).__name__)
             caps = [(max(0.0, a), min(d, max(b, a + 0.08)), w) for a, b, w in caps]
+            # BiBi Dec 20: exact subtitle words, timed by the heard words; heard words only when no subtitle exists
+            _Lx, _ox = real_subs_x(k)
+            _sc = srt_caps_for_cut(_Lx, c["st"], d, caps, i + 1, _ox)
+            if _sc: caps = _sc
         words += [{"t0": tpos + a, "t1": tpos + b, "word": str(w).upper()} for a, b, w in caps]
         spans.append((k, c["st"], d, d_real, tpos, c["kind"], caps))
         QA["blocks"].append({"cut": i + 1, "kind": c["kind"], "src_start": round(c["st"], 2), "src_end": round(c["en"], 2),
