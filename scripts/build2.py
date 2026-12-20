@@ -1315,6 +1315,209 @@ def _center_place(tw, th, lay, faces, locked=None):
         if ov == 0: break
     return best[1], "center"
 
+
+# ---------------- montage: keep opening / end credits and title cards out (BiBi Dec 20) ----------------
+_CREDIT_WORDS = re.compile(
+    r"\b(directed by|produced by|written by|screenplay|executive producers?|director of photography|"
+    r"production designer|costume designer|film editor|edited by|casting by|music by|music supervisor|"
+    r"visual effects|special effects|sound design|associate producers?|co-producers?|a .{0,30} production|"
+    r"all rights reserved|copyright|subtitles? by|translated by)\b|\xa9", re.I)
+
+
+def _cue_is_credit(text):
+    return bool(_CREDIT_WORDS.search(str(text or "")))
+
+
+def last_story_dialogue_end(subs, dur):
+    """End time of the last real spoken line of the story, or None.
+    Credit-roll text lines are ignored, and a dialogue block after a long silent gap in the final part
+    (a post-credit scene) is ignored too, so the cutoff lands where the story really ends."""
+    cues = []
+    for row in subs or []:
+        try:
+            a, b, tx = float(row[0]), float(row[1]), str(row[2])
+        except Exception:
+            continue
+        if not re.search(r"[A-Za-z]", tx) or _cue_is_credit(tx):
+            continue
+        if re.fullmatch(r"\s*[\[(][^\])]*[\])]\s*", tx):      # sound descriptions like "[music]"
+            continue
+        cues.append((a, max(b, a)))
+    if len(cues) < 8 or dur <= 0:
+        return None
+    cues.sort()
+    # drop trailing post-credit dialogue: separated from the story by a long gap and sitting in the last part
+    while len(cues) > 8:
+        gap_at = None
+        for i in range(len(cues) - 1, 0, -1):
+            if cues[i][0] - cues[i - 1][1] >= 60.0 and cues[i][0] >= 0.75 * dur:
+                gap_at = i; break
+        if gap_at is None:
+            break
+        cues = cues[:gap_at]
+    return cues[-1][1]
+
+
+def montage_safe_range(dur, kind="movie", subs=None):
+    """Allowed montage source range (lo, hi): never the opening credits / intro, never the end credits.
+    Feature films lose the last ~15% (at least 10 min when the film is long enough); episodes lose the OP head
+    and the ED tail. When subtitles exist, nothing after the last real story line (+ small buffer) is used."""
+    dur = float(dur or 0.0)
+    if dur <= 1.0:
+        return 0.0, max(1.0, dur)
+    kind = str(kind or "movie").lower()
+    ep_kind = kind in ("anime", "series", "cartoon", "tv", "episode", "show", "web_series", "webseries")
+    if dur > 2400.0 and not (ep_kind and dur <= 3600.0):
+        # feature film (or a long special): opening credits up to ~2 min, end credits / post-credit scenes at the end
+        lo = 120.0
+        tail = max(0.15 * dur, min(600.0, 0.25 * dur))
+        hi = dur - tail
+    elif dur > 900.0:
+        # ~20-25 min episodes: OP roughly in the first 8% (max 2 min), ED in the last ~16%
+        lo = min(120.0, dur * 0.08) if ep_kind else min(150.0, dur * 0.10)
+        hi = dur * 0.84
+    else:
+        lo = min(30.0, dur * 0.05)
+        hi = dur * 0.86
+    last = last_story_dialogue_end(subs, dur)
+    if last is not None and 0.40 * dur <= last < dur:
+        hi_sub = last + 10.0
+        # trust the subtitles only if they do not cut away an unreasonable part of the story
+        if hi_sub >= 0.50 * dur:
+            hi = min(hi, hi_sub)
+    if hi - lo < 30.0:                      # degenerate ranges: keep a usable middle window
+        lo, hi = 0.10 * dur, max(0.10 * dur + 30.0, 0.85 * dur)
+        hi = min(hi, dur)
+    return float(lo), float(hi)
+
+
+def _credit_frame(g):
+    """One gray frame (~320x180 float 0-255): True for black frames, dark credits / title / logo cards,
+    credit text over a dark or frozen picture."""
+    import cv2
+    h, w = g.shape
+    med = float(np.median(g))
+    if float(g.mean()) < 16.0 or (float(g.std()) < 5.0 and float(g.mean()) < 30.0):
+        return True                                   # black / flat dark frame
+    thr = max(140.0, med + 70.0)
+    bright = g > thr
+    bf = float(bright.mean())
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(bright.astype(np.uint8), 8)
+    glyph_mask = np.zeros(bright.shape, bool); glyphs = []
+    for i in range(1, n):
+        x, y, cw, chh, area = stats[i]
+        if area < 3:
+            continue
+        if 3 <= chh <= 0.16 * h and cw <= 0.10 * w and area <= 0.6 * cw * chh + 2:
+            glyphs.append((x, y, cw, chh)); glyph_mask[lab == i] = True
+    glyph_area = float(glyph_mask.mean())
+    rows = []
+    for c in sorted(glyphs, key=lambda c: c[1] + c[3] / 2):
+        cy = c[1] + c[3] / 2
+        for r in rows:
+            if abs(r["cy"] - cy) <= max(3.0, 0.5 * c[3]):
+                r["items"].append(c); break
+        else:
+            rows.append({"cy": cy, "items": [c]})
+    trows = centered = 0
+    for r in rows:
+        it = r["items"]
+        if len(it) >= 3:
+            trows += 1
+            xs0 = min(c[0] for c in it); xs1 = max(c[0] + c[2] for c in it)
+            if 0.25 <= (xs0 + xs1) / 2 / w <= 0.75:
+                centered += 1
+    textlike = glyph_area >= 0.5 * bf and bf < 0.25
+    if med < 70.0 and textlike and (trows >= 1 or len(glyphs) >= 4) and bf > 0.0008:
+        return True                                   # bright text on a dark background: credits / title card
+    if trows >= 3 and centered >= 2 and textlike and glyph_area > 0.002:
+        return True                                   # several centred text lines over a semi-dark / frozen picture
+    return False
+
+
+def _text_rows(g):
+    """Rows of small high-contrast bright glyph shapes (text), as (centre y, centre x fraction, count)."""
+    import cv2
+    h, w = g.shape
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    th = cv2.morphologyEx(g.astype(np.uint8), cv2.MORPH_TOPHAT, k).astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    m = (th > 45) & (g > 150) & (np.abs(gx) > 60)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), 8)
+    gl = []
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if area >= 2 and 3 <= ch <= 0.16 * h and cw <= 0.10 * w:
+            gl.append((x, y, cw, ch))
+    rows = []
+    for c in sorted(gl, key=lambda c: c[1] + c[3] / 2):
+        cy = c[1] + c[3] / 2
+        for r in rows:
+            if abs(r["cy"] - cy) <= max(7.0, 0.8 * c[3]):
+                r["items"].append(c); break
+        else:
+            rows.append({"cy": cy, "items": [c]})
+    out = []
+    for r in rows:
+        it = r["items"]
+        if len(it) >= 4:
+            x0 = min(c[0] for c in it); x1 = max(c[0] + c[2] for c in it)
+            out.append((r["cy"], (x0 + x1) / 2 / w, len(it)))
+    return out
+
+
+def _overlay_credit_text(arr):
+    """Several lines of credit text laid over a picture (any brightness): the lines scroll steadily up,
+    or stay fixed on screen while the picture behind them moves or is frozen."""
+    R = [_text_rows(f) for f in arr]
+    counts = sorted(len(r) for r in R)
+    if counts[len(counts) // 2] < 2:
+        return False
+    up = down = still = 0
+    for a, b in zip(R, R[1:]):
+        for cy, cx, _n in a:
+            moved = None
+            for cy2, cx2, _n2 in b:
+                if abs(cx - cx2) < 0.06 and 0.4 <= abs(cy2 - cy) <= 12.0:
+                    if moved is None or abs(cy2 - cy) < abs(moved):
+                        moved = cy2 - cy
+                if abs(cy2 - cy) < 0.8 and abs(cx - cx2) < 0.04:
+                    still += 1
+            if moved is not None:
+                if moved < 0: up += 1
+                else: down += 1
+    if up >= 4 and up >= 3 * max(1, down):
+        return True                                   # scrolling end-credit roll
+    motion = float(np.abs(np.diff(arr, axis=0)).mean()) if len(arr) > 1 else 0.0
+    if still >= 4 and still > 2 * (up + down) and motion < 12.0:
+        return True                                   # static credit / cast card text
+    return False
+
+
+_CREDIT_CACHE = {}
+
+
+def montage_shot_bad(src, t, d):
+    """True if a montage shot [t, t+d] shows black frames, credits, a title / logo card or credit text."""
+    key = (src, round(float(t), 2), round(float(d), 2))
+    if key in _CREDIT_CACHE:
+        return _CREDIT_CACHE[key]
+    bad = False
+    try:
+        W, H, n = 320, 180, 8
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", src, "-t", f"{d + 0.1:.2f}",
+                              "-vf", f"fps={n},scale={W}:{H},format=gray", "-f", "rawvideo", "-"],
+                             capture_output=True, timeout=30).stdout
+        nf = len(raw) // (W * H)
+        if nf >= 2:
+            arr = np.frombuffer(raw[:nf * W * H], np.uint8).reshape(nf, H, W).astype(np.float32)
+            hits = sum(1 for f in arr if _credit_frame(f))
+            bad = hits >= max(1, int(np.ceil(0.34 * nf))) or _overlay_credit_text(arr)
+    except Exception:
+        bad = False
+    _CREDIT_CACHE[key] = bad
+    return bad
+
 # ---------------- main build ----------------
 # BiBi Dec 18: user asks -> song bed clearly audible under dialogue from 0 s (+5 dB, ducking kept), montage max 12-15 s,
 # quiet after the last spoken line max ~3 s, then straight into the montage with a smooth (not sudden) song rise.
@@ -1357,6 +1560,9 @@ def _join_fx(meta, out):
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out])
 
 def build(srcs, song, plan, cat_entry, out_path):
+    _xc = exact_cuts_of(plan)
+    if _xc:
+        return build_exact(srcs, song, plan, cat_entry, out_path, _xc)
     QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}, "checks": {}})
     audio = plan.get("audio") or {}
     dlg_db = min(-4.0, max(-12.0, float(audio.get("dialogue_db", -12))) + BED_BOOST_DB); mon_db = float(audio.get("montage_db", -3))
@@ -1655,16 +1861,14 @@ def build(srcs, song, plan, cat_entry, out_path):
         return _lens[src]
     ckind = str(plan.get("kind") or plan.get("content_type") or "movie")
     def _safe(k):
-        """allowed montage range: movies never in the last min(300 s, 8%); episodes/anime skip OP head + ED tail (last 12%)"""
+        """allowed montage range: no opening credits / intro, no end credits (duration margins + subtitle end of story)"""
         try: dur_k = float(infos[k][0].get("format", {}).get("duration") or 0) or _src_len(srcs[k])
         except Exception: dur_k = _src_len(srcs[k])
-        # BiBi Dec 18: movies can have a post-credit scene after the end credits, so leave out the final part.
-        if ckind == "movie" and dur_k > 1800: return 90.0, min(dur_k - 420.0, dur_k * 0.88)
-        if dur_k > 900:
-            # BiBi Dec 18: skip the intro at the start and the credits / post-credit scene at the end.
-            if ckind in ("anime", "series", "cartoon"): return min(120.0, dur_k * 0.08), dur_k * 0.84
-            return min(150.0, dur_k * 0.1), dur_k * 0.84
-        return 0.0, dur_k * 0.88
+        # BiBi Dec 20: montage shots showed credit scenes. Use the wider credit-safe range, tightened by the
+        # last real spoken line of the subtitles when they are available.
+        try: subs_k = subs_of(k)
+        except Exception: subs_k = []
+        return montage_safe_range(dur_k, ckind, subs_k)
     def _clamp(k, t, d):
         lo, hi = _safe(k)
         if lo <= t <= hi - d: return t
@@ -1892,6 +2096,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                     if float(mid.mean()) < 18.0 or float(mid.std()) < 6.0: return None          # black / flat
                     if blk > 0.75 and 0 < int((bright > 0.02).sum()) < 40: return None         # white text rows on black = credits
                     if _credit_text(arr, tc): return None                                       # OP/ED credits text over picture
+                    if montage_shot_bad(src_p, tc, d_clip): return None                         # credits / title cards / black frames
                     df = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
                     cut = [i for i, v in enumerate(df) if v > max(28.0, 3.5 * float(np.median(df)))]
                     calm = [v for i, v in enumerate(df) if i not in cut]
@@ -1914,7 +2119,7 @@ def build(srcs, song, plan, cat_entry, out_path):
                         if best_sc > 9.0 and not cuts_ and abs(off) <= 4.0: break
                     return best_t if best_sc >= 0 else None      # every probe was black/credits -> caller picks elsewhere
                 except Exception:
-                    return max(0.0, t_hint)
+                    return None                                  # cannot verify the spot: let the caller pick a checked one
             if mon_t0 is None: mon_t0 = tpos
             if explicit and mon_it:
                 tot_h = sum(holds); sc_h = (mon_it[3] / tot_h) if tot_h > mon_it[3] + 0.05 else 1.0
@@ -1957,8 +2162,15 @@ def build(srcs, song, plan, cat_entry, out_path):
                             cand_ = lo_e + ((q3 * 0.6180339887 + j * 0.137) % 1.0) * max(1.0, hi_e - lo_e - d_j)
                             if _free(k, cand_, d_j) and _best_action_ts(srcs[k], cand_, d_j) is not None:
                                 alt_ = _best_action_ts(srcs[k], cand_, d_j); break
+                        if alt_ is None:                       # nothing checked nearby: scan the safe range densely
+                            for q4 in range(120):
+                                cand_ = lo_e + ((q4 * 0.381966 + j * 0.7548) % 1.0) * max(1.0, hi_e - lo_e - d_j)
+                                if _best_action_ts(srcs[k], cand_, d_j, only_hint=True) is not None:
+                                    alt_ = cand_; break
                         if alt_ is not None:
                             t = alt_; log("MN:nointro")
+                        else:
+                            t = _clamp(k, t, d_j); log("MN:noalt")
                     g_ = grade
                     if drop_grade and drop_at is not None and grid[j] >= drop_at - 0.05: g_ = grade_of(drop_grade)
                     QA.setdefault("montage_src_t", []).append(round(t, 1))
@@ -1988,15 +2200,26 @@ def build(srcs, song, plan, cat_entry, out_path):
                 tries = 0
                 while (not _free(k, t, d) or not (_safe_cur[0] <= t <= _safe_cur[1] - d)) and tries < 40:
                     t = _clamp(k, t + 3.1 + (tries % 3), d); tries += 1
-                if not _free(k, t, d) or t > _safe_cur[1] - d:      # fresh action footage elsewhere, still inside the safe range
+                shifted_bad = (_safe_cur[0] <= t <= _safe_cur[1] - d) and montage_shot_bad(srcs[k], t, d)
+                if not _free(k, t, d) or t > _safe_cur[1] - d or t < _safe_cur[0] or shifted_bad:      # fresh action footage elsewhere, still inside the safe range
                     lo_, hi_ = _safe_cur; q = 0; tt = None
                     while q < 60 and (tt is None or not _free(k, tt, d)):
                         tt = _best_action_ts(srcs[k], lo_ + ((q + j) * 0.6180339887 % 1.0) * max(1.0, hi_ - lo_ - d), d); q += 1
                     if tt is None or not _free(k, tt, d):      # last resort: plain unique spot, never a repeat
                         for q2 in range(200):
                             tt = lo_ + ((q2 * 0.381966 + j * 0.7548) % 1.0) * max(1.0, hi_ - lo_ - d)
-                            if _free(k, tt, d) and _best_action_ts(srcs[k], tt, d) is not None: break
-                    t = tt if tt is not None else _clamp(k, t, d)
+                            if _free(k, tt, d) and _best_action_ts(srcs[k], tt, d, only_hint=True) is not None: break
+                        else:
+                            tt = None
+                    if tt is None:                             # no checked free spot: any checked spot inside the safe range
+                        for q5 in range(120):
+                            cand_ = lo_ + ((q5 * 0.381966 + j * 0.7548) % 1.0) * max(1.0, hi_ - lo_ - d)
+                            if _best_action_ts(srcs[k], cand_, d, only_hint=True) is not None:
+                                tt = cand_; break
+                    if tt is None:
+                        tt = _clamp(k, t if t < 9000 else tcl_, d)
+                        if not (lo_ <= tt <= hi_ - d): tt = lo_
+                    t = tt
                     log("MN:fresh")
                 QA.setdefault("montage_src_t", []).append(round(t, 1))
                 used_iv.append((k, t, t + d)); _co(k)["shots"].append(round(float(t), 2))
@@ -2198,6 +2421,187 @@ def build(srcs, song, plan, cat_entry, out_path):
     note(stage="qa", **QA)
     note(stage="render", total=round(total, 2), blocks=len(clips), montage_cuts=len(grid) - 1, tempo=round(tempo, 1))
     return total
+
+# ---------------- exact same-as-reference cuts (BiBi Dec 20) ----------------
+def exact_cuts_of(plan):
+    """Validated 'exact_cuts' list from the plan, or None. Each cut: kind dialogue|montage, start_sec, end_sec (source seconds)."""
+    cuts = plan.get("exact_cuts")
+    if not isinstance(cuts, list) or not cuts:
+        return None
+    out = []
+    for c in cuts:
+        if not isinstance(c, dict): raise RuntimeError("exact cut must be an object")
+        a, b = float(c["start_sec"]), float(c["end_sec"])
+        if b - a < 0.15: raise RuntimeError("exact cut too short")
+        kind = "montage" if str(c.get("kind") or "dialogue") == "montage" else "dialogue"
+        out.append({"kind": kind, "source_id": c.get("source_id") or "main", "episode": c.get("episode"), "st": a, "en": b})
+    return out
+
+
+def build_exact(srcs, song, plan, cat_entry, out_path, cuts):
+    """Cut exactly the planned source spans in the planned order and lengths: no dialogue search, no trimming,
+    no gap tightening, no shot relocation, no 90 s cap. Landscape full frame, hard cuts, no flash/zoom/effects.
+    Song plays from 0 s at low background level and rises only for a planned montage."""
+    import kw_caps as KW
+    QA.clear(); QA.update({"blocks": [], "sync": [], "faces": {}, "layout": {}, "audio": {}, "checks": {}, "exact": True})
+    mode = "zoom_crop" if plan.get("frame_mode") == "zoom_crop" else "letterbox"
+    L = layout_for(mode); bx, by, bw, bh = L["bx"], L["by"], L["bw"], L["bh"]
+    QA["layout"] = {"mode": "fullscreen" if mode == "zoom_crop" else "landscape"}
+    lang_free = R.is_language_free(plan)
+    infos = {}
+    for k, p in srcs.items():
+        info, w, h = R.probe(p)
+        if not (h >= 700 or w >= 1200): log("Q:low"); raise RuntimeError("low res")
+        infos[k] = (info, w, h)
+        if not lang_free: R.verify_english_audio(p, require_english=True, info=info)
+    QA["checks"]["audio"] = {"ok": True, "language_free": lang_free}
+    grade = grade_of(plan.get("grade")); sharp = float(plan.get("sharpen") if plan.get("sharpen") is not None else 0.6)
+
+    def key_of(c):
+        for cand in (c.get("episode"), c.get("source_id")):
+            if cand is not None and str(cand) in srcs: return str(cand)
+        return "main" if "main" in srcs else next(iter(srcs))
+
+    segs, words, shots_tl, faces_tl, spans = [], [], [], [], []
+    tpos = 0.0
+    for i, c in enumerate(cuts):
+        k = key_of(c); src = srcs[k]; d = c["en"] - c["st"]
+        p = os.path.join(WORK, f"x{i}.mp4")
+        info = box_segment(src, c["st"], d, infos[k][1], infos[k][2], mode, "auto_face", L, grade, sharp, p, f"x{i}")
+        segs.append(p)
+        d_real = real_dur(p, d)
+        for sh_ in info:
+            shots_tl.append((tpos + sh_["t0"], tpos + sh_["t1"]))
+            x, sc, ox, oy = sh_["map"]
+            for t, ff in sh_["samples"]:
+                faces_tl.append((tpos + t, [((bx + ox + (f[0] - x) * sc) / 2, (by + oy + f[1] * sc) / 2, f[2] * sc / 2, f[3] * sc / 2) for f in ff]))
+        caps = []
+        if c["kind"] == "dialogue":
+            try: caps = [(a, b, getattr(w_, "raw", "") or str(w_)) for a, b, w_ in src_words(src, c["st"], d) if -0.05 <= a < d - 0.05]
+            except Exception as e: note(stage="exact_caps", err=type(e).__name__)
+            caps = [(max(0.0, a), min(d, max(b, a + 0.08)), w) for a, b, w in caps]
+        words += [{"t0": tpos + a, "t1": tpos + b, "word": str(w).upper()} for a, b, w in caps]
+        spans.append((k, c["st"], d, d_real, tpos, c["kind"], caps))
+        QA["blocks"].append({"cut": i + 1, "kind": c["kind"], "src_start": round(c["st"], 2), "src_end": round(c["en"], 2),
+                             "dur": round(d_real, 2), "out_start": round(tpos, 2)})
+        tpos += d_real
+    total = tpos
+    tl = os.path.join(WORK, "box_tl.mp4")
+    R.assemble(segs, tl); log("C:ok")
+    for p in segs: os.remove(p)
+    try:
+        tl_dur = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", tl],
+                                               text=True, timeout=20).strip())
+        if 1.0 < tl_dur < total: total = tl_dur
+    except Exception:
+        pass
+
+    # ---- dialogue audio (characters' voices), each cut at its exact planned span
+    n = int(total * SR) + SR
+    dlg = np.zeros((n, 2), np.float32)
+    for k, st, d, d_real, at, kind, caps in spans:
+        a = np.array(vocals48(srcs[k], st, d), np.float32)
+        fr = a[: len(a) // 480 * 480].reshape(-1, 480, 2)
+        if len(fr):
+            e = np.sqrt((fr ** 2).mean(axis=(1, 2))); act = e[e > 10 ** (-45 / 20)]
+            if len(act):
+                g = 10 ** (-18 / 20) / float(np.sqrt((act ** 2).mean()))
+                a = a * min(g, 0.98 / max(1e-6, float(np.abs(a).max())))
+        i0 = int(at * SR); m_ = min(len(a), n - i0, int(d_real * SR) + 480)
+        if m_ > 0: dlg[i0:i0 + m_] += a[:m_]
+    n = int(total * SR); dlg = dlg[:n]
+
+    # ---- song: continuous from 0 s, low under dialogue, louder on a planned montage
+    audio = plan.get("audio") or {}
+    song_p = plan.get("song") or {}
+    s0 = float(song_p.get("start_sec") or 0)
+    mus = pcm(song, max(0.0, s0), total + 2, SR, 2)
+    if len(mus) < n and len(mus) > SR:
+        mus = np.tile(mus, ((n // len(mus)) + 2, 1))
+    mus = np.array(mus[:n], np.float32)
+    if len(mus) < n: mus = np.concatenate([mus, np.zeros((n - len(mus), 2), np.float32)])
+    def _rms(x):
+        return float(np.sqrt((x ** 2).mean())) if len(x) else 0.0
+    mus_r = _rms(mus) or 1e-6
+    dref = 10 ** (-18 / 20)
+    low_db = float(audio.get("dialogue_db", -18))
+    hi_db = float(audio.get("montage_db", -3))
+    g_low = dref * 10 ** (low_db / 20) / mus_r
+    g_hi = dref * 10 ** (hi_db / 20) / mus_r
+    env = np.full(n, g_low, np.float32)
+    mon = [(at, at + d_real) for k, st, d, d_real, at, kind, caps in spans if kind == "montage"]
+    rise = int(RISE_SEC * SR)
+    for a_, b_ in mon:
+        i0, i1 = int(a_ * SR), min(n, int(b_ * SR))
+        env[i0:i1] = g_hi
+        r0 = max(0, i0 - rise)
+        if i0 > r0: env[r0:i0] = np.maximum(env[r0:i0], np.linspace(g_low, g_hi, i0 - r0).astype(np.float32))
+        r1 = min(n, i1 + rise)
+        if r1 > i1 and i1 < n: env[i1:r1] = np.maximum(env[i1:r1], np.linspace(g_hi, g_low, r1 - i1).astype(np.float32))
+    mus *= env[:, None]
+    mix = dlg + mus
+    wav = os.path.join(WORK, "mix.f32")
+    mix.astype(np.float32).tofile(wav)
+    afin = loud_chain(wav)
+    QA["audio"]["montage_spans"] = [[round(a_, 2), round(b_, 2)] for a_, b_ in mon]
+
+    # ---- captions: small, inside the lower part of the picture, only while someone speaks
+    ass = os.path.join(WORK, "caps.ass"); sky = False
+    if L["full"]: pt, pb = int(CH * 0.54), int(CH * 0.70)
+    else: pt, pb = by + int(bh * 0.55), by + bh
+    lay = {"plate_x": 0, "plate_y": pt // 2, "plate_w": bw // 2, "plate_h": (pb - pt) // 2}
+    def faces_at(tt):
+        best = min(faces_tl, key=lambda z: abs(z[0] - tt), default=(0, []))
+        return best[1] if abs(best[0] - tt) < 0.5 else []
+    words = drop_repeated_phrases(words)
+    if (plan.get("caption") or {}).get("style", "serif_keyword_glow") == "serif_keyword_glow" and not L["full"]:
+        try:
+            cap_ = plan.get("caption") or {}
+            hl = {w: "#%02X%02X%02X" % _rgb((cap_.get("highlight_colors") or {}).get(str(w).upper(), KW.PALETTE[i % len(KW.PALETTE)]))
+                  if (cap_.get("highlight_colors") or {}).get(str(w).upper()) else KW.PALETTE[i % len(KW.PALETTE)]
+                  for i, w in enumerate(cap_.get("highlight_words") or [])}
+            def faces_px(tt):
+                return [(f[0] * 2, f[1] * 2, f[2] * 2, f[3] * 2) for f in faces_at(tt)]
+            QA["captions"] = KW.build(words, ass, (bx, by, bw, bh), pr_rows(tl, bh), faces_px, hl, CW, CH, fx=cap_.get("fx") or os.environ.get("CAPTION_FX") or "minimal_pro")
+            sky = True; log("CAP:kw")
+        except Exception as e:
+            note(stage="kwcaps", err=f"{type(e).__name__}: {str(e)[:300]}")
+    if not sky:
+        try:
+            import sys
+            sys.path.insert(0, os.path.join(ROOT, "skycaps"))
+            import dialogue_caps as DC
+            from pathlib import Path
+            import caption_rotation as CRot
+            sty = CRot.STYLES.get((plan.get("caption") or {}).get("sky_style") or "P07") or CRot.STYLES["P07"]
+            DC.place = _center_place
+            sky = bool(DC.build(words, total, lay, faces_at=faces_at, out_ass=Path(ass), shots=shots_tl, style=sty))
+            if sky: _recolor(ass, plan.get("caption") or {})
+        except Exception as e:
+            note(stage="skycaps", err=f"{type(e).__name__}: {str(e)[:300]}")
+    if not sky:
+        R.make_ass([(w["t0"], w["t1"], w["word"]) for w in words], "", [], "glow", bh, ass, False); log("CAP:fb")
+
+    bg = (f"[v2]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,boxblur=24:3,eq=brightness=-0.14:saturation=0.80:contrast=0.95,scale={CW}:{CH},setsar=1[bg];"
+          if plan.get("background") == "blur" else f"[v2]scale={CW}:{CH},setsar=1,drawbox=c=black:t=fill[bg];")
+    fc = ("[0:v]split=2[bx0][v2];[bx0]null[box];" + bg + f"[bg][box]overlay={bx}:{by}[c2];"
+          f"[c2]ass={ass}:fontsdir=skycaps/remotion/public/fonts,setsar=1,setdar=9/16,fps={FPS},format=yuv420p[vout];"
+          f"[1:a]{afin}[aout]")
+    run(["ffmpeg", "-y", "-v", "error", "-i", tl, "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", wav,
+         "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-aspect", "9:16", "-shortest", "-t", f"{total:.3f}",
+         "-c:v", "libx264", "-preset", "faster", "-threads", "0", "-profile:v", "high", "-level", "5.2", "-b:v", "35M", "-maxrate", "40M", "-bufsize", "70M",
+         "-g", "120", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", out_path])
+    log("X:exact"); os.remove(tl); os.remove(wav)
+    qa_frames(out_path, total, L)
+    note(stage="qa", **QA)
+    note(stage="render", total=round(total, 2), exact_cuts=len(cuts))
+    return total
+
+
+def pr_rows(tl, bh):
+    import kw_caps as KW
+    return KW.pic_rows(tl, bh)
+
 
 def loud_chain(wav):
     """two-pass loudnorm (EBU R128) -> -14 LUFS integrated, -1 dBTP, linear gain when possible; safe single-pass fallback"""
