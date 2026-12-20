@@ -10,6 +10,7 @@ API_ID = int(os.environ["TG_API_ID"]); API_HASH = os.environ["TG_API_HASH"]
 PHONE = os.environ["TG_PHONE"]; PAT = os.environ["GH_PAT"]; REPO = os.environ["REPO"]
 TARGETS = [t.strip() for t in os.environ.get("TARGETS", "Bhupi820970/skywalker-shorts").split(",") if t.strip()]
 DEVICE = os.environ.get("DEVICE") or "Skywalker"
+SECRET_NAME = os.environ.get("SECRET_NAME") or "TG_SESSION"
 API = "https://api.github.com"
 
 def gh(method, path, body=None):
@@ -70,7 +71,7 @@ async def main():
             print("NEED_2FA"); sys.exit(1)
     if not done: print("CODE_FAILED"); sys.exit(1)
     s = c.session.save(); print("::add-mask::" + s)
-    save_secret("TG_SESSION", s)
+    save_secret(SECRET_NAME, s)
     gh("DELETE", f"/repos/{REPO}/actions/variables/SKY_TG_CODE")
     print("LOGGED_IN"); await c.disconnect()
 

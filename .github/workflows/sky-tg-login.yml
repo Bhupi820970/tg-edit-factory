@@ -4,6 +4,7 @@ on:
     inputs:
       targets: { description: "comma list of repos that get this session", required: false, default: "Bhupi820970/skywalker-shorts" }
       device: { description: "device name shown in Telegram", required: false, default: "Skywalker" }
+      secret_name: { description: "secret name to store session under", required: false, default: "TG_SESSION" }
 permissions:
   contents: read
 jobs:
@@ -27,6 +28,7 @@ jobs:
           REPO: ${{ github.repository }}
           TARGETS: ${{ inputs.targets }}
           DEVICE: ${{ inputs.device }}
+          SECRET_NAME: ${{ inputs.secret_name }}
         run: |
           echo "::add-mask::$TG_API_ID"; echo "::add-mask::$TG_API_HASH"; echo "::add-mask::$TG_PHONE"
           python -u scripts/sky_tg_login.py
