@@ -254,10 +254,32 @@ def _run_age_sec(x, now=None):
     except Exception:
         return 0.0                                     # unknown age -> treat as recent (busy)
 
+QUEUED_NOJOBS_SEC = 15 * 60     # a queued run that still has 0 jobs after 15 min never started on GitHub's side
+
+def _queued_without_jobs(x):
+    """True if GitHub reports no jobs at all for this run (stuck before queueing; cannot be cancelled)."""
+    try:
+        repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", "")
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{x.get('id')}/jobs?per_page=1",
+                                     headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "tgef"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return int(json.load(r).get("total_count", 1)) == 0
+    except Exception:
+        return False                                   # can't tell -> keep the age rule only
+
 def run_counts_busy(x, me, status, now=None):
     if str(x.get("id")) == str(me): return False
-    if status == "queued" and _run_age_sec(x, now) > QUEUED_STALE_SEC: return False
+    if status == "queued":
+        age = _run_age_sec(x, now)
+        if age > QUEUED_STALE_SEC: return False
+        if age > QUEUED_NOJOBS_SEC and _queued_without_jobs(x): return False
     return True
+
+WATCH_WORKFLOW = "drive-watch.yml"      # the Drive watcher never touches Telegram -> never counts as busy
+
+def is_worker_run(x):
+    """Only runs that can use the shared Telegram session count as busy (not the Drive watcher itself)."""
+    return not str(x.get("path", "")).endswith("/" + WATCH_WORKFLOW)
 
 def other_active_runs():
     repo, tok, me = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", ""), str(os.environ.get("GITHUB_RUN_ID", ""))
@@ -266,7 +288,7 @@ def other_active_runs():
         req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?status={st}&per_page=50",
                                      headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "tgef"})
         with urllib.request.urlopen(req, timeout=20) as r:
-            n += sum(1 for x in json.load(r).get("workflow_runs", []) if run_counts_busy(x, me, st))
+            n += sum(1 for x in json.load(r).get("workflow_runs", []) if is_worker_run(x) and run_counts_busy(x, me, st))
     return n
 
 def set_output(v):
@@ -295,6 +317,72 @@ def check():
     if pend: log("Q:fp_pending")
     log(f"Q:todo={len(todo)}")
     set_output(1 if (todo or pend) else 0)
+
+# ---------------- Drive watcher (backup for late/dropped GitHub schedules) ----------------
+WATCH_TOTAL_SEC = 345 * 60     # one watcher run keeps checking for ~5.75 h
+WATCH_TICK_SEC = 10 * 60       # ...every 10 min
+INTAKE_WORKFLOW = "intake.yml"
+
+def intake_runs_active():
+    """Intake runs that are running or freshly queued (stale queued zombies ignored, same rule as the busy check)."""
+    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", "")
+    n = 0
+    for st in ("in_progress", "queued", "waiting", "pending", "requested"):
+        q = "queued" if st in ("pending", "requested") else st
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/actions/workflows/{INTAKE_WORKFLOW}/runs?status={st}&per_page=50",
+            headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "tgef"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            n += sum(1 for x in json.load(r).get("workflow_runs", []) if run_counts_busy(x, "", q))
+    return n
+
+def dispatch_intake():
+    return dispatch_workflow(INTAKE_WORKFLOW)
+
+def watch_tick():
+    """One check: if Drive has unprocessed plans and no intake run is active, start one intake run."""
+    from common import load_enc
+    state = load_enc("data/state.enc", {})
+    today = datetime.date.today().isoformat()
+    if time.time() - state.get("auth_fail", 0) < AUTH_BACKOFF: log("W:halt"); return "halt"
+    if state.get("cap_day") == today: log("W:capday"); return "capday"
+    d, files = list_drive()
+    if files is None: return "nodrive"
+    state = migrate(state, files)
+    todo = unprocessed(state, files)
+    pend = pending_failed_uploads(state)
+    log(f"W:todo={len(todo)}")
+    if not (todo or pend): return "idle"
+    if intake_runs_active(): log("W:active"); return "active"
+    code = dispatch_intake()
+    log(f"W:dispatch:{code}")
+    return "dispatch"
+
+def watch():
+    t_end = time.time() + WATCH_TOTAL_SEC
+    while True:
+        try:
+            res = watch_tick()
+        except Exception as e:
+            res = "err"; log(f"W:err:{type(e).__name__}")
+        if res == "dispatch":
+            time.sleep(120)                  # let the new intake run register before the next tick
+        if time.time() + WATCH_TICK_SEC > t_end: break
+        time.sleep(WATCH_TICK_SEC)
+    if os.environ.get("WATCH_CHAIN", "1") == "1":
+        try:
+            log(f"W:chain:{dispatch_workflow(WATCH_WORKFLOW)}")   # keep watching without waiting for a GitHub schedule
+        except Exception as e:
+            log(f"W:chainerr:{type(e).__name__}")
+
+def dispatch_workflow(wf):
+    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ.get("GH_TOKEN", "")
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/dispatches",
+                                 data=json.dumps({"ref": "main"}).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json",
+                                          "User-Agent": "tgef", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.status
 
 # ---------------- run ----------------
 def git(*a):
@@ -534,6 +622,8 @@ if __name__ == "__main__":
     try:
         if mode == "check":
             check(); sys.exit(0)
+        if mode == "watch":
+            watch(); sys.exit(0)
         sys.exit(run())
     except SystemExit: raise
     except Exception as e:
