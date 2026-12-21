@@ -1594,6 +1594,60 @@ def _join_fx(meta, out):
     run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex", ";".join(fc), "-map", "[vout]", "-an",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", out])
 
+# ---------------- minimum length + plan-line checks (BiBi Dec 20/21) ----------------
+MIN_EDIT_SEC = float(getattr(R, "MIN_FINAL_SEC", 25.0))   # every edit >= 25 s (final QA rejects shorter ones)
+EXT_MARGIN = 1.5            # extra seconds aimed for: gap tightening / frame rounding can shave a little off
+EXT_MAX_BLOCK = 45.0        # one dialogue clip never grows past this
+
+def extend_window(cues, st, en, need, busy=(), lead=None, hold=None, gap_max=None, max_len=EXT_MAX_BLOCK, offset=0.0):
+    """BiBi Dec 21: plans with one short dialogue (8-14 s) + a 9-10 s montage rendered 12-18 s edits and were thrown
+    away by the 25 s final check after a full 4K render. Grow the clip with the SAME scene's next subtitle lines
+    (then the lines just before it) while the gap between spoken lines stays small (<= gap_max), so it stays one
+    cohesive scene, never a random far-away shot. cues: [(a, b, text)] source seconds; busy: [(a, b)] source
+    ranges used by other clips; offset: measured subtitle -> audio shift. -> (new_st, new_en, gained_sec)."""
+    import srt_caps as SC
+    lead = LEAD_PAD if lead is None else lead
+    hold = HOLD_DEF if hold is None else hold
+    gap_max = GAP_MAX if gap_max is None else gap_max
+    sp = sorted((float(a) + offset, float(b) + offset) for a, b, t in (cues or [])
+                if SC.clean_cue(t) and not _cue_is_credit(t))
+    st, en = float(st), float(en)
+    new_st, new_en = st, en
+    def free(a, b): return not any(a < y and b > x for x, y in (busy or ()))
+    def gained(): return (new_en - en) + (st - new_st)
+    last = new_en - hold
+    for a, b in sp:                                   # forward: the lines that follow in the same scene
+        if gained() >= need: break
+        if b <= last + 0.05: continue
+        if a - last > gap_max: break
+        cand = b + hold
+        if cand - new_st > max_len or not free(new_en, cand): break
+        new_en, last = cand, b
+    first = new_st + lead
+    for a, b in reversed(sp):                         # backward: the lines just before it
+        if gained() >= need: break
+        if a >= first - 0.05: continue
+        if first - b > gap_max: break
+        cand = max(0.0, a - lead)
+        if new_en - cand > max_len or not free(cand, new_st): break
+        new_st, first = cand, a
+    return new_st, new_en, round(gained(), 3)
+
+def lines_absent(L, texts):
+    """True when NONE of the planned lines is anywhere in a real subtitle track of this title (best fuzzy score
+    under the 72 candidate floor): the plan's line is wrong / from another film, so another file cannot help."""
+    if not L or len(L) < 50: return False
+    tx = [t for t in texts if str(t or "").strip()]
+    return bool(tx) and all(not sub_cands(L, t, None) for t in tx)
+
+def single_line_variants(s):
+    """BiBi Dec 20: a wrong word / wrong line in the plan must not cancel the edit. When the planned start and end
+    lines are not found together (e.g. the end line is from another scene minutes away), try the start line's own
+    scene, then the end line's own scene. Each is still found by its exact words and confirmed by the audio."""
+    a = str(s.get("dialogue_start_text") or "").strip(); b = str(s.get("dialogue_end_text") or "").strip()
+    if not a or not b or norm(a) == norm(b) or s.get("_single"): return []
+    return [dict(s, dialogue_end_text=a, _single="start"), dict(s, dialogue_start_text=b, dialogue_end_text=b, _single="end")]
+
 def build(srcs, song, plan, cat_entry, out_path):
     _xc = exact_cuts_of(plan)
     if _xc:
@@ -1664,7 +1718,10 @@ def build(srcs, song, plan, cat_entry, out_path):
     sharp = min(1.5, max(0.0, float(plan.get("sharpen", 0.6))))
     # ---- dialogue blocks
     clips = []
-    for s in sorted(plan["scenes"], key=lambda s: s["order"]):
+    _scene_q = sorted(plan["scenes"], key=lambda s: s["order"]); _si = 0; _done_orders = set()
+    while _si < len(_scene_q):
+        s = _scene_q[_si]; _si += 1
+        if s.get("_single") and s["order"] in _done_orders: continue
         k = key(s.get("episode")); Ls = subs_of(k)
         ap = R.ts(s["approx_time"]) if s.get("approx_time") else None
         bk = s["dialogue_start_text"][:80] + "|" + (s.get("dialogue_end_text") or "")[:80]
@@ -1763,7 +1820,12 @@ def build(srcs, song, plan, cat_entry, out_path):
             q.update({"status": "FAILED", "why": "planned_lines_not_found", "method_seen": m.get("method"),
                       "fail_note": "planned dialogue not found in subtitles/audio with high confidence -> edit not made (no random scene)",
                       "closest_start": m.get("closest_start")})
-            QA["blocks"].append(q); log("M:x:nf"); continue
+            if s.get("_single"): q["single_line"] = s["_single"]
+            QA["blocks"].append(q); log("M:x:nf")
+            _alt = single_line_variants(s)
+            if _alt:
+                _scene_q[_si:_si] = _alt; log("M:single")
+            continue
         q.update({"status": "unverified" if m.get("unverified") else "verified", "method": m.get("method"), "matched": m["matched"],
                   "heard": m["heard"], "src_t": round(m["st"], 2), "dur": round(m["en"] - m["st"], 2)})
         if m.get("closest_start") is not None: q.update({"closest_start": m["closest_start"], "closest_end": m["closest_end"]})
@@ -1776,6 +1838,8 @@ def build(srcs, song, plan, cat_entry, out_path):
         # BiBi Dec 18: remember the clip start that the matched words in m["ws"] are measured from,
         # because later trims can move m["st"].
         m.setdefault("ws_st", float(m["st"]))
+        if s.get("_single"): q["single_line"] = s["_single"]; log("M:single:ok")
+        _done_orders.add(s["order"])
         clips.append((k, s, m, q))
     log(f"M:{len(clips)}:{sum(1 for c in clips if c[2].get('unverified'))}")
     n_req = len(plan["scenes"]); QA["preflight"] = {"requested": n_req, "resolved": len(clips),
@@ -1783,6 +1847,17 @@ def build(srcs, song, plan, cat_entry, out_path):
     log(f"PF:{len(clips)}/{n_req}")          # pre-flight: every requested dialogue block resolved (coded, no titles)
     if len(clips) < n_req:
         QA["fail_note"] = "planned dialogue line(s) not found with high confidence: " + ", ".join(str(b.get("order")) for b in QA["blocks"] if b.get("status") == "FAILED")
+        note(stage="qa_fail", blocks=QA["blocks"][-6:])          # the reason survives a failed render (was lost)
+        _absent = []
+        for s_f in plan["scenes"]:
+            if s_f["order"] in _done_orders: continue
+            try:
+                L_f, o_f = real_subs(key(s_f.get("episode")))
+                _absent.append(o_f in ("embedded", "opensubtitles") and lines_absent(L_f, [s_f.get("dialogue_start_text"), s_f.get("dialogue_end_text")]))
+            except Exception:
+                _absent.append(False)
+        if _absent and all(_absent):
+            log("PF:plan"); raise RuntimeError("planned dialogue not in subtitles")
         log("PF:x"); raise RuntimeError("planned dialogue not found")
     for _k, s, m, _q in clips:      # no dead footage: start ~0.7 s before the FIRST PLANNED word, end 1-2 s after the LAST one
         if m.get("method") == "forced_alignment":
@@ -1822,6 +1897,37 @@ def build(srcs, song, plan, cat_entry, out_path):
                     mj["dup"] = True; ov_fixes += 1; log("D:ovdup")
     clips = [c for c in clips if not c[2].get("dup") and c[2]["en"] - c[2]["st"] >= 0.5]
     sc_chk["overlap_fixes"] = ov_fixes
+    if clips and not music_only:
+        _fb = plan.get("flashback") or {}
+        _hm = bool(_fb) and _fb.get("present", True) and _fb.get("duration_sec") is not None
+        _md = min(MON_MAX, float(_fb.get("duration_sec") or MON_DEF)) if _hm else 0.0
+        _need = MIN_EDIT_SEC + EXT_MARGIN - (_md + sum(float(m_["en"]) - float(m_["st"]) for _k_, _s_, m_ in clips))
+        ext_rows = []
+        for ci in reversed(range(len(clips))):
+            if _need <= 0: break
+            k_e, s_e, m_e = clips[ci]
+            try:
+                L_e, o_e = real_subs(k_e)
+                if o_e not in ("embedded", "opensubtitles") or not L_e: continue
+                busy_ = [(float(m2["st"]) - 1.0, float(m2["en"]) + 1.0) for j2, (k2, _s2, m2) in enumerate(clips) if j2 != ci and k2 == k_e]
+                off_, res_ = 0.0, None
+                for _pass in range(2):
+                    n_st, n_en, g_ = extend_window(L_e, m_e["st"], m_e["en"], _need, busy_, offset=off_)
+                    if g_ <= 0.3: break
+                    hw_ = src_words(srcs[k_e], n_st, n_en - n_st)
+                    import srt_caps as SC
+                    caps_, inf_ = SC.srt_caption(L_e, n_st, n_en - n_st, hw_)
+                    if not caps_: break
+                    if abs(float(inf_.get("offset") or 0.0) - off_) <= 0.3:
+                        res_ = (n_st, n_en, g_); break
+                    off_ = float(inf_.get("offset") or 0.0)
+                if res_ is None:
+                    log("X:ext:x"); ext_rows.append({"block": s_e["order"], "ok": False}); continue
+                m_e["st"], m_e["en"] = res_[0], res_[1]; _need -= res_[2]
+                ext_rows.append({"block": s_e["order"], "ok": True, "gained": res_[2], "offset": round(off_, 2)}); log("X:ext")
+            except Exception as e:
+                note(stage="extend", err=f"{type(e).__name__}: {str(e)[:120]}")
+        if ext_rows: QA["checks"]["extend"] = ext_rows
     if not lang_free and clips:
         # BiBi Dec 18: voice loudness is checked HERE, at the clip step, before montage cutting / mixing / 4K encode.
         vox_rows = []
@@ -1874,6 +1980,11 @@ def build(srcs, song, plan, cat_entry, out_path):
             if dur < 1.0: continue
         plan_items.append((kind, ordv, t_, dur, idx)); t_ += dur
     total = t_
+    if not music_only and total < MIN_EDIT_SEC - 0.05:
+        # BiBi Dec 20: never shorter than 25 s. Stop here, before montage cutting and the 4K encode, instead of
+        # rendering for 20+ minutes and failing the final check.
+        note(stage="short", total=round(total, 2), montage=round(Mdur, 2)); log("X:short")
+        raise RuntimeError("edit too short")
     tempo, beats, song_len = R.beats_of(song)
     song_p = plan.get("song") or {}
     drop = float(song_p.get("beat_drop_sec") if song_p.get("beat_drop_sec") is not None else (cat_entry.get("beat_drop_sec") or 0))

@@ -939,6 +939,8 @@ if __name__ == "__main__":
         em = str(e).lower()
         code = ("noeng" if (isinstance(e, NoEnglishAudioError) or "no english audio" in em) else
                 "qa" if (isinstance(e, FinalQAFailError) or "final qa failed" in em) else
+                "dlgplan" if "planned dialogue not in subtitles" in em else
+                "short" if "edit too short" in em else
                 "dlg" if ("planned dialogue not found" in em or "no block verified" in em or "planned dialogue voice muted" in em) else
                 "hsub" if (isinstance(e, HardsubSourceError) or "hardsub source" in em) else
                 "lowres" if "low res" in em else "song" if "song not found" in em else "render")

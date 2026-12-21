@@ -398,6 +398,7 @@ def _parse_candidates(reply, plan, ep, loose, skip_hashes=None):
     if not links and vinfo(reply):             # direct-file bot: the reply itself is the candidate
         vi0 = vinfo(reply); links = [((vi0["name"] or "") + " " + (vi0["caption"] or ""), ("direct", reply))]
     al = any_lang(plan)
+    late = []   # lines whose (truncated) label names Hindi/Japanese: tried last, the real file's audio decides
     for line, action in links:
         if _pick_hash(line) in skip_hashes:
             rej.append(("skip", "")); continue
@@ -406,15 +407,20 @@ def _parse_candidates(reply, plan, ep, loose, skip_hashes=None):
         if HS.filename_has_hardsub(line): rej.append(("hsub", qt)); log("HSUB:reject"); continue
         # "Org Hindi" releases carry the original audio too, so keep them when the bot lists them.
         org_dual = bool(re.search(r"\b(org|original)\b", line, re.I)) and not bool(re.search(r"\b(japanese|jap|jpn)\b", line, re.I))
-        if not al and _is_hindi_only(line) and not org_dual: rej.append(("hin", qt)); continue
+        # BiBi Dec 21: a 1080p episode button whose label says Hindi/Japanese was dropped without a click, although
+        # the label is cut at ~55 chars and multi-audio files often carry English too. The label no longer decides:
+        # such lines are tried after the others and _lang_check reads the real file's audio tracks when it arrives.
+        lang_late = (not al) and _is_hindi_only(line) and not org_dual
         if not matches(plan, line, ep, loose): rej.append(("nomatch", qt)); continue
         k, sz = rank(line, plan.get("year"))
         if sz and not (min_sz <= sz <= MAX): rej.append(("size", qt, round(sz / 1024 ** 3, 1))); continue
-        if QRE.search(line): cands.append((k, line, action, reply))
+        if lang_late: rej.append(("hin_late", qt)); late.append((k, line, action, reply))
+        elif QRE.search(line): cands.append((k, line, action, reply))
         else: fallback.append((k, line, action, reply))   # bot truncates filenames at ~55 chars so '1080p' can be cut off
     cands.sort(key=lambda x: x[0], reverse=True)
     fallback.sort(key=lambda x: x[0], reverse=True)
-    return cands + fallback, cands, fallback, links, rej
+    late.sort(key=lambda x: x[0], reverse=True)
+    return cands + fallback + late, cands, fallback, links, rej
 
 
 LANG_NON_EN = re.compile(r"\b(hin|hindi|tam|tamil|tel|telugu|mal|kan|ben|urd|mar|guj|pan|jpn|ja|japanese|kor|ko|spa|es|fre|fra|fr|ger|deu|de|ita|it|rus|ru|chi|zho|zh|por|pt|ara|tha|ind|vie|tur|pol)\b", re.I)
@@ -566,6 +572,7 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
                 msg = got; break
             lc = await _lang_check(c, got); log(f"B:lang:{lc}")
             if lc == "no":                       # no English audio (e.g. Japanese/Hindi only): try the next file, never store it
+                state["_lang_rej"] = int(state.get("_lang_rej") or 0) + 1
                 note(stage="fetch", rejected_noeng=vi.get("name")); continue
             try: json.dump({"pick_hash": _pick_hash(line)}, open("last_pick.json", "w"))
             except OSError: pass
@@ -581,12 +588,16 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
         r = await flood(lambda: c.send_file(vault, path, supports_streaming=True, caption=""))
         os.remove(path); log("U:ok"); return r.id
 
+def fail_code(lang_rej):
+    """E: code when no usable file was found: files offered but all non-English audio vs nothing offered."""
+    return "E:noengsrc" if int(lang_rej or 0) > 0 else "E:nomedia"
+
 async def main():
     plan = json.load(open("plan.json"))
     state = load_enc("data/state.enc", {})
     today = datetime.date.today().isoformat()
     if state.get("day") != today: state.update(day=today, dms=0, joins=0)
-    state.pop("_hit_cap", None)
+    state.pop("_hit_cap", None); state.pop("_lang_rej", None)
     c = await tg_client(); ch = await channels(c); vault = ch["Raw_Media_Vault"]
     eps = plan.get("episodes") or [None] if plan["content_type"] != "movie" else [None]
     ids = {}
@@ -603,8 +614,11 @@ async def main():
                 state[lk] = sorted(ids_)[-500:]
         if not mid:
             hit_cap = bool(state.pop("_hit_cap", False))
+            lang_rej = int(state.pop("_lang_rej", 0) or 0)
             save_enc("data/state.enc", state)
-            log("E:cap" if hit_cap else "E:nomedia")
+            # BiBi Dec 21: "bot ne file di phir bhi skip" -> say WHY: the bots did send files, but every one had
+            # only non-English audio (E:noengsrc), which is different from no file at all (E:nomedia).
+            log("E:cap" if hit_cap else fail_code(lang_rej))
             await c.disconnect(); return 1
         ids[str(ep) if ep is not None else "main"] = mid
     state.pop("_hit_cap", None)

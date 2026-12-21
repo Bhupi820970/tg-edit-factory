@@ -219,14 +219,34 @@ def pending_failed_uploads(state):
     return any(e.get("status") == "running" and e.get("attempts", 0) >= MAX_ATTEMPTS for e in plans.values())
 
 # ---------------- Drive ----------------
+def drive_service():
+    """A fresh Drive client (new HTTPS connection)."""
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    creds = service_account.Credentials.from_service_account_info(json.loads(os.environ["GDRIVE_SA_JSON"]), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+def read_plan_text(d, f, tries=4, sleep=time.sleep, new_service=None):
+    """Read one plan file. BiBi Dec 21 (Drive read fails): the Drive client opened at the start of the batch sat idle
+    through a 30-60 min render, the server closed its connection, and all 4 retries reused that dead connection
+    (SSL UNEXPECTED_EOF every time). Each retry now opens a fresh client. -> (text, client, error)"""
+    new_service = new_service or drive_service
+    err = None
+    for i in range(tries):
+        try:
+            return read_text(d, f), d, None
+        except Exception as e:
+            err = e; log(f"Q:readretry:{i + 1}")
+            sleep(3 * (i + 1))
+            try: d = new_service()
+            except Exception as e2: err = e2
+    return None, d, err
+
 def list_drive():
     sa, folder = os.environ.get("GDRIVE_SA_JSON"), os.environ.get("EDITPLANS_FOLDER_ID")
     if not sa or not folder:
         log("Q:nosa"); return None, None
-    from google.oauth2 import service_account
-    from googleapiclient.discovery import build
-    creds = service_account.Credentials.from_service_account_info(json.loads(sa), scopes=["https://www.googleapis.com/auth/drive.readonly"])
-    d = build("drive", "v3", credentials=creds, cache_discovery=False)
+    d = drive_service()
     files, tok = [], None
     while True:
         r = d.files().list(q=f"'{folder}' in parents and trashed = false", pageSize=100, pageToken=tok,
@@ -431,6 +451,9 @@ LAST_E = ""
 WHY_MSG = {"nomedia": "teeno bots pe file nahi mili (ya English audio wali file nahi mili)",
            "nomedia_any": "teeno bots pe file nahi mili",
            "noeng": "file mein asli English audio nahi mila (sirf Hindi/Japanese tha)",
+           "noengsrc": "bot ne file di, lekin har file mein sirf Japanese/Hindi audio tha (English audio wali file kisi bot pe nahi mili)",
+           "dlgplan": "plan file ki dialogue line is movie/episode ke subtitles mein hai hi nahi (plan ki line galat hai), isliye edit nahi bana",
+           "short": "plan ka scene + montage 25 second se chhota ban raha tha aur usi scene ka aage/peeche ka hissa bhi nahi mila",
            "qa": "final video auto-check pass nahi kar paya, isliye galat video upload nahi kiya",
            "fetch": "file laate waqt error aaya", "dlg": "dialogue match nahi hua, isliye galat scene upload nahi kiya",
            "lowres": "file ki quality kam thi", "song": "song Music_Vault mein nahi mila",
@@ -488,9 +511,9 @@ def process(plan, fid, n, state_marks=True):
         rc, auth, cap = step("userbot/fetch.py", fetch_env, n)
         if rc != 0 or not os.path.exists(os.path.join(ROOT, "render_blob.txt")):
             cleanup()
-            if try_idx > 0 and LAST_E == "nomedia" and last_code in WHY_MSG:
+            if try_idx > 0 and LAST_E in ("nomedia", "noengsrc") and last_code in WHY_MSG:
                 return False, last_code, auth, cap
-            return False, ("auth" if auth else "cap" if cap else "nomedia" if LAST_E == "nomedia" else "fetch"), auth, cap
+            return False, ("auth" if auth else "cap" if cap else LAST_E if LAST_E in ("nomedia", "noengsrc") else "fetch"), auth, cap
         blob = open(os.path.join(ROOT, "render_blob.txt")).read(); os.remove(os.path.join(ROOT, "render_blob.txt"))
         rc, auth, cap = step("scripts/render.py", {"RENDER_BLOB": blob}, n)
         if rc == 0:
@@ -571,10 +594,7 @@ def run():
             att = attempts_for(st, f, retry_failed=retry_failed) + 1
             mark(f["id"], mt=f["mt"], status="running", attempts=att, name=f["name"]); push_state()
             log(f"Q:{n}:start a{att}")
-            raw, rerr = None, None
-            for _try in range(4):                      # network hiccup (broken pipe / SSL EOF) is not a bad plan
-                try: raw = read_text(d, f); break
-                except Exception as e: rerr = e; time.sleep(5 * (_try + 1))
+            raw, d, rerr = read_plan_text(d, f)        # network hiccup (broken pipe / SSL EOF) is not a bad plan
             if raw is None:
                 mark_final_failure(f["id"], f["name"], None, "failed", "fetch"); note(stage="queue", file=f["name"], read_error=str(rerr)[:300])
                 summary["failed"] += 1; fail_notes.append(f"{f['name']} (Drive read)"); log(f"Q:{n}:readfail"); push_state(); continue
