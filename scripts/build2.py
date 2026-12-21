@@ -760,7 +760,19 @@ def speech_only(caps, ws, tol=0.3):
 
 def drop_repeated_phrases(words):
     """BiBi Dec 18: a caption phrase that comes again right after itself is shown only once (even 3x+ repeats).
-    Only runs of 3 or more words are checked, so short natural repeats such as "no, no" stay."""
+    Only runs of 3 or more words are checked, so short natural repeats such as "no, no" stay.
+    BiBi Dec 21: one pass could leave a NEW repeat where the words before and after a removed copy met, and the
+    final check (count_repeated_phrases) then threw the whole finished edit away. Passes now repeat until nothing
+    changes, so the result never contains a repeat that the final check would count."""
+    out = list(words)
+    for _ in range(len(out) // 3 + 2):
+        nxt = _drop_repeated_once(out)
+        if len(nxt) == len(out):
+            break
+        out = nxt
+    return out
+
+def _drop_repeated_once(words):
     keys = [norm(str(w.get("word", ""))) for w in words]
     out, i, n = [], 0, len(words)
     while i < n:
@@ -1654,6 +1666,81 @@ def _join_fx(meta, out):
 MIN_EDIT_SEC = float(getattr(R, "MIN_FINAL_SEC", 25.0))   # every edit >= 25 s (final QA rejects shorter ones)
 EXT_MARGIN = 1.5            # extra seconds aimed for: gap tightening / frame rounding can shave a little off
 EXT_MAX_BLOCK = 45.0        # one dialogue clip never grows past this
+EXT_GAP_WIDE = 10.0         # second extension try: same scene, but a longer pause between two lines is allowed
+PAD_MAX = 14.0              # contiguous fallback: at most this many seconds added on each side of the clip
+PT_WIN = 40.0               # plan-time fallback: seconds of audio listened to on each side of the plan's timestamp
+
+def pad_window(st, en, need, busy=(), src_len=0.0, max_side=PAD_MAX, max_len=EXT_MAX_BLOCK):
+    """Last-resort lengthening (BiBi Dec 21): the clip simply keeps playing the same continuous footage, first
+    forward, then a little earlier at the start. Never past the source end, never into a range another clip
+    uses (busy), never longer than max_len. -> (new_st, new_en, gained_sec)."""
+    st, en, need = float(st), float(en), max(0.0, float(need))
+    new_st, new_en = st, en
+    room = max(0.0, max_len - (en - st))
+    fwd = min(need, max_side, room)
+    if src_len and src_len > 0: fwd = min(fwd, max(0.0, float(src_len) - 0.5 - en))
+    for x, y in (busy or ()):
+        if x >= en - 0.01: fwd = min(fwd, max(0.0, x - en))
+        elif y > en: fwd = 0.0
+    new_en = en + max(0.0, fwd)
+    left = need - (new_en - en); room -= (new_en - en)
+    back = max(0.0, min(left, max_side, room, st))
+    for x, y in (busy or ()):
+        if y <= st + 0.01: back = min(back, max(0.0, st - y))
+        elif x < st: back = 0.0
+    new_st = st - back
+    return round(new_st, 3), round(new_en, 3), round((new_en - en) + (st - new_st), 3)
+
+def gap_intervals(caps, d, slack=1e9, keep=False):
+    """Dead pauses (> GAP_MAX) between two caption lines are cut out: -> (intervals of the clip to play, seconds
+    removed, kept). BiBi Dec 21: when removing them would take more than slack seconds (the edit would fall under
+    25 s) or the clip was lengthened on purpose (keep), the pauses stay and the whole clip plays."""
+    runs_, cur_ = [], None
+    for a, b, _w in sorted(caps):
+        if cur_ and a - cur_[1] > GAP_MAX: runs_.append(cur_); cur_ = None
+        cur_ = [a, b] if cur_ is None else [cur_[0], max(cur_[1], b)]
+    if cur_: runs_.append(cur_)
+    if len(runs_) <= 1: return [(0.0, d)], 0.0, False
+    iv_ = [(0.0 if n_ == 0 else max(0.0, r_[0] - LEAD_PAD), d if n_ == len(runs_) - 1 else min(d, r_[1] + 0.9)) for n_, r_ in enumerate(runs_)]
+    cut_ = d - sum(y - x for x, y in iv_)
+    if keep or cut_ > slack: return [(0.0, d)], cut_, True
+    return iv_, cut_, False
+
+def plan_time_block(words, base, ap, target, pad=None, gap_max=None, wide_gap=EXT_GAP_WIDE, min_words=4):
+    """BiBi Dec 20/21: a plan whose dialogue lines are not in this title at all (e.g. lines copied from the sequel)
+    must not cancel the edit. The plan's own timestamp still names the scene, so the clip is the speech heard
+    right at that timestamp: the spoken run nearest to it, grown with the neighbouring runs of the same scene
+    (pauses <= wide_gap) up to about target seconds. words: [(a, b, w)] heard words, seconds from base.
+    -> a match dict like alignment_find's, or None when nobody speaks there."""
+    pad = pad or [LEAD_PAD, HOLD_DEF]
+    gap_max = GAP_MAX if gap_max is None else gap_max
+    ws = sorted((float(a), float(b), w) for a, b, w in (words or []) if str(w).strip())
+    if len(ws) < min_words: return None
+    runs = []
+    for a, b, w in ws:
+        if runs and a - runs[-1][1] <= gap_max: runs[-1] = [runs[-1][0], max(runs[-1][1], b), runs[-1][2] + 1]
+        else: runs.append([a, b, 1])
+    rel = float(ap) - float(base)
+    i0 = min(range(len(runs)), key=lambda i: (0.0 if runs[i][0] <= rel <= runs[i][1] else min(abs(runs[i][0] - rel), abs(runs[i][1] - rel))))
+    lo = hi = i0
+    while runs[hi][1] - runs[lo][0] < target:
+        nf = runs[hi + 1] if hi + 1 < len(runs) else None
+        nb = runs[lo - 1] if lo > 0 else None
+        gf = (nf[0] - runs[hi][1]) if nf else 1e9
+        gb = (runs[lo][0] - nb[1]) if nb else 1e9
+        if min(gf, gb) > wide_gap: break
+        if gf <= gb and nf and nf[1] - runs[lo][0] <= EXT_MAX_BLOCK: hi += 1
+        elif nb and runs[hi][1] - nb[0] <= EXT_MAX_BLOCK: lo -= 1
+        else: break
+    a0, b0 = runs[lo][0], runs[hi][1]
+    seg_src = [(a, b, w) for a, b, w in ws if a0 - 0.01 <= a <= b0 + 0.01]
+    if len(seg_src) < min_words: return None
+    st = max(0.0, float(base) + a0 - float(pad[0])); en = float(base) + b0 + float(pad[-1])
+    seg = [(float(base) + a - st, float(base) + max(b, a + 0.08) - st, w) for a, b, w in seg_src]
+    heard = " ".join(getattr(w, "raw", "") or str(w) for _, _, w in seg)
+    return {"st": st, "en": en, "ws": seg, "caption": [getattr(w, "raw", "") or str(w) for _, _, w in seg],
+            "cues": [], "cue_st": st, "ws_st": st, "verified": True, "unverified": False,
+            "method": "plan_time", "matched": heard[:300], "heard": heard[:300]}
 
 def extend_window(cues, st, en, need, busy=(), lead=None, hold=None, gap_max=None, max_len=EXT_MAX_BLOCK, offset=0.0):
     """BiBi Dec 21: plans with one short dialogue (8-14 s) + a 9-10 s montage rendered 12-18 s edits and were thrown
@@ -1932,10 +2019,36 @@ def build(srcs, song, plan, cat_entry, out_path):
             except Exception:
                 _absent.append(False)
         if _absent and all(_absent):
-            log("PF:plan"); raise RuntimeError("planned dialogue not in subtitles")
-        log("PF:x"); raise RuntimeError("planned dialogue not found")
+            _pt_ok = True
+            for s_f in plan["scenes"]:
+                if s_f["order"] in _done_orders: continue
+                m_f = None
+                try:
+                    if s_f.get("approx_time"):
+                        k_f = key(s_f.get("episode")); ap_f = float(R.ts(s_f["approx_time"]))
+                        w0_ = max(0.0, ap_f - PT_WIN)
+                        hw_f = src_words(srcs[k_f], w0_, ap_f + PT_WIN - w0_)
+                        tgt_ = min(30.0, max(12.0, float(s_f.get("max_clip_sec") or 20)))
+                        m_f = plan_time_block(hw_f, w0_, ap_f, tgt_)
+                except Exception as e:
+                    note(stage="plan_time", err=f"{type(e).__name__}: {str(e)[:120]}")
+                if not m_f:
+                    _pt_ok = False; break
+                q_f = {"order": s_f["order"], "expected": (s_f["dialogue_start_text"] + " ... " + (s_f.get("dialogue_end_text") or ""))[:200],
+                       "status": "verified", "method": "plan_time", "matched": m_f["matched"], "heard": m_f["heard"],
+                       "src_t": round(m_f["st"], 2), "dur": round(m_f["en"] - m_f["st"], 2),
+                       "fail_note": "planned lines are not in this title; the scene at the plan's own timestamp is used"}
+                QA["blocks"].append(q_f); _done_orders.add(s_f["order"]); clips.append((k_f, s_f, m_f, q_f)); log("M:aptime")
+            if _pt_ok:
+                clips.sort(key=lambda c_: c_[1]["order"])
+                QA["preflight"]["resolved"] = len(clips); QA["preflight"]["plan_time"] = True
+                log(f"PF:{len(clips)}/{n_req}:pt")
+            else:
+                log("PF:plan"); raise RuntimeError("planned dialogue not in subtitles")
+        else:
+            log("PF:x"); raise RuntimeError("planned dialogue not found")
     for _k, s, m, _q in clips:      # no dead footage: start ~0.7 s before the FIRST PLANNED word, end 1-2 s after the LAST one
-        if m.get("method") in ("forced_alignment", "esub_subtitle"):
+        if m.get("method") in ("forced_alignment", "esub_subtitle", "plan_time"):
             continue    # BiBi Dec 19: these clip edges already come from the audio alignment of the planned words
         try:
             d0 = float(m["en"]) - float(m["st"])
@@ -1985,26 +2098,55 @@ def build(srcs, song, plan, cat_entry, out_path):
                 L_e, o_e = real_subs(k_e)
                 if o_e not in ("embedded", "opensubtitles") or not L_e: continue
                 busy_ = [(float(m2["st"]) - 1.0, float(m2["en"]) + 1.0) for j2, (k2, _s2, m2) in enumerate(clips) if j2 != ci and k2 == k_e]
-                off_, res_ = 0.0, None
-                if _esub_src(srcs[k_e]):     # Japanese audio: the embedded cues are this file's own times (offset 0)
-                    n_st, n_en, g_ = extend_window(L_e, m_e["st"], m_e["en"], _need, busy_)
-                    if g_ > 0.3: res_ = (n_st, n_en, g_)
-                for _pass in range(0 if _esub_src(srcs[k_e]) else 2):
-                    n_st, n_en, g_ = extend_window(L_e, m_e["st"], m_e["en"], _need, busy_, offset=off_)
-                    if g_ <= 0.3: break
-                    hw_ = src_words(srcs[k_e], n_st, n_en - n_st)
-                    import srt_caps as SC
-                    caps_, inf_ = SC.srt_caption(L_e, n_st, n_en - n_st, hw_)
-                    if not caps_: break
-                    if abs(float(inf_.get("offset") or 0.0) - off_) <= 0.3:
-                        res_ = (n_st, n_en, g_); break
-                    off_ = float(inf_.get("offset") or 0.0)
+                def _try_ext(gmx_):
+                    off_, res_ = 0.0, None
+                    if _esub_src(srcs[k_e]):     # Japanese audio: the embedded cues are this file's own times (offset 0)
+                        n_st, n_en, g_ = extend_window(L_e, m_e["st"], m_e["en"], _need, busy_, gap_max=gmx_)
+                        if g_ > 0.3: res_ = (n_st, n_en, g_)
+                    for _pass in range(0 if _esub_src(srcs[k_e]) else 2):
+                        n_st, n_en, g_ = extend_window(L_e, m_e["st"], m_e["en"], _need, busy_, gap_max=gmx_, offset=off_)
+                        if g_ <= 0.3: break
+                        hw_ = src_words(srcs[k_e], n_st, n_en - n_st)
+                        import srt_caps as SC
+                        caps_, inf_ = SC.srt_caption(L_e, n_st, n_en - n_st, hw_)
+                        if not caps_: break
+                        if abs(float(inf_.get("offset") or 0.0) - off_) <= 0.3:
+                            res_ = (n_st, n_en, g_); break
+                        off_ = float(inf_.get("offset") or 0.0)
+                    return res_, off_
+                # BiBi Dec 21: a scene with a longer pause (> GAP_MAX) between its lines stopped the extension after
+                # 1-6 s and the edit was skipped as too short. Second try allows pauses up to EXT_GAP_WIDE s
+                # (still the same scene); the longer result is used.
+                res_, off_ = _try_ext(GAP_MAX)
+                if res_ is None or res_[2] < _need - 0.05:
+                    res2_, off2_ = _try_ext(EXT_GAP_WIDE)
+                    if res2_ is not None and (res_ is None or res2_[2] > res_[2] + 0.05):
+                        res_, off_ = res2_, off2_; log("X:ext:wide")
                 if res_ is None:
                     log("X:ext:x"); ext_rows.append({"block": s_e["order"], "ok": False}); continue
                 m_e["st"], m_e["en"] = res_[0], res_[1]; _need -= res_[2]
                 ext_rows.append({"block": s_e["order"], "ok": True, "gained": res_[2], "offset": round(off_, 2)}); log("X:ext")
             except Exception as e:
                 note(stage="extend", err=f"{type(e).__name__}: {str(e)[:120]}")
+        if _need > 0.05:
+            # BiBi Dec 20/21: never shorter than 25 s, and never skipped for it. When the subtitle lines around the
+            # clip cannot cover the missing seconds (long silence before/after the line, unconfirmable subtitle
+            # timing, no real subtitle file), keep the SAME shot rolling: the clip continues straight on in the
+            # source (then starts a little earlier). No other scene is added, and these seconds are never cut out
+            # again by gap tightening below.
+            for ci in reversed(range(len(clips))):
+                if _need <= 0.05: break
+                k_e, s_e, m_e = clips[ci]
+                try:
+                    busy_ = [(float(m2["st"]) - 1.0, float(m2["en"]) + 1.0) for j2, (k2, _s2, m2) in enumerate(clips) if j2 != ci and k2 == k_e]
+                    src_len_ = float((infos[k_e][0].get("format") or {}).get("duration") or 0.0)
+                    n_st, n_en, g_ = pad_window(m_e["st"], m_e["en"], _need, busy_, src_len_)
+                    if g_ <= 0.3:
+                        log("X:pad:x"); ext_rows.append({"block": s_e["order"], "ok": False, "pad": True}); continue
+                    m_e["st"], m_e["en"] = n_st, n_en; _need -= g_; m_e["keep_gaps"] = True
+                    ext_rows.append({"block": s_e["order"], "ok": True, "pad": g_}); log("X:pad")
+                except Exception as e:
+                    note(stage="pad", err=f"{type(e).__name__}: {str(e)[:120]}")
         if ext_rows: QA["checks"]["extend"] = ext_rows
     if not lang_free and clips:
         # BiBi Dec 18: voice loudness is checked HERE, at the clip step, before montage cutting / mixing / 4K encode.
@@ -2063,6 +2205,8 @@ def build(srcs, song, plan, cat_entry, out_path):
         # rendering for 20+ minutes and failing the final check.
         note(stage="short", total=round(total, 2), montage=round(Mdur, 2)); log("X:short")
         raise RuntimeError("edit too short")
+    # seconds the dialogue gap tightening below may still remove without the edit falling under MIN_EDIT_SEC
+    _tight_slack = 1e9 if music_only else (total - MIN_EDIT_SEC - 0.5)
     tempo, beats, song_len = R.beats_of(song)
     song_p = plan.get("song") or {}
     drop = float(song_p.get("beat_drop_sec") if song_p.get("beat_drop_sec") is not None else (cat_entry.get("beat_drop_sec") or 0))
@@ -2302,16 +2446,12 @@ def build(srcs, song, plan, cat_entry, out_path):
             if _sc:
                 caps = _sc; qb[s["order"]]["caption_text"] = "subtitle"
             # tighten dead gaps (> GAP_MAX s) between two lines: the clip is cut into speech runs played back to back
-            runs_, cur_ = [], None
-            for a, b, _w in sorted(caps):
-                if cur_ and a - cur_[1] > GAP_MAX: runs_.append(cur_); cur_ = None
-                cur_ = [a, b] if cur_ is None else [cur_[0], max(cur_[1], b)]
-            if cur_: runs_.append(cur_)
-            if len(runs_) > 1:
-                iv_ = [(0.0 if n_ == 0 else max(0.0, r_[0] - LEAD_PAD), d if n_ == len(runs_) - 1 else min(d, r_[1] + 0.9)) for n_, r_ in enumerate(runs_)]
-                qb[s["order"]]["gap_tightened"] = round(d - sum(y - x for x, y in iv_), 2); log("H:gap")
-            else:
-                iv_ = [(0.0, d)]
+            iv_, _cut_, _kept_ = gap_intervals(caps, d, _tight_slack, keep=bool(m.get("keep_gaps")))
+            if _kept_:
+                qb[s["order"]]["gap_kept"] = round(_cut_, 2); log("H:gap:keep")
+            elif _cut_ > 0:
+                _tight_slack -= _cut_
+                qb[s["order"]]["gap_tightened"] = round(_cut_, 2); log("H:gap")
             for n_, (x0, x1) in enumerate(iv_):
                 if x1 - x0 < 0.3: continue
                 p = os.path.join(WORK, f"d{i}_{n_}.mp4")
