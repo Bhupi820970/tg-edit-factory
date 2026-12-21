@@ -12,7 +12,7 @@ BOT = os.environ.get("FILTER_BOT", "")                  # old bot username (secr
 # An entry is a username, or "name:<chat title words>" resolved from the account's own dialogs at run time.
 FALLBACK_BOTS = os.environ.get("FALLBACK_FILTER_BOTS", "")
 
-from common import is_language_free
+from common import is_language_free, is_anime, jpn_esub_tracks
 import hardsub as HS   # BiBi Dec 21: burned-in / hardcoded subtitle files are never used
 
 def any_lang(plan):
@@ -189,6 +189,18 @@ def _is_hindi_only(text):
     t = text or ""
     return bool(HINDI_ONLY.search(t)) and not bool(ENG_TAG.search(t))
 
+# BiBi Dec 21: anime may use Japanese audio + English soft subtitles (ESUB) when no English-audio file exists.
+JPN_TAG = re.compile(r"\b(japanese|jap|jpn)\b", re.I)
+ESUB_TAG = re.compile(r"\b(?:e[\s\-]?subs?|msubs?|eng(?:lish)?[\s\-]*sub(?:s|titles?|bed)?|subbed)\b", re.I)
+
+def _label_lang_skip(lbl, plan):
+    """label-only language skip. Anime plans: a Japanese-labelled file is NOT skipped (its real tracks decide: Japanese
+    audio + English soft subtitles is accepted). A Hindi-only label is still skipped for every plan."""
+    t = (lbl or "").replace(".", " ").replace("_", " ")
+    if not _is_hindi_only(t): return False
+    if is_anime(plan) and JPN_TAG.search(t): return False
+    return True
+
 NAV_BTN = re.compile(r"^(?:next|back|prev|previous|pages?\b|send\s*all|language|quality|season|episode|year|close|cancel|help|home|backup|join|updates|how\s*to)", re.I)
 PREV_BTN = re.compile(r"(?:\bprev(?:ious)?\b|\bback\b|«|⬅|◀|⏮)", re.I)
 NEXT_BTN = re.compile(r"(?:\bnext\b|»|›|➡️|➡|▶|⏭|\bpage\s*[2-9]\b|\b1\s*/\s*[2-9]\d*\b)", re.I)
@@ -268,13 +280,15 @@ async def from_vault(c, vault, plan, ep, state):
     idx = state.setdefault("vault_index", {})
     eng_ids = set(state.get("vault_eng_ids") or [])
     al = any_lang(plan)
+    anime = is_anime(plan)
     low = set(state.get("vault_lowres") or [])
     # BiBi Dec 18: he put the files into Raw_Media_Vault himself. Scan the vault and use the newest matching
     # file, instead of returning an older indexed file that already failed.
     # whole vault (not just the newest 300). A file already in the vault is ALWAYS used before asking the bot:
     # English-tagged/verified first, then any untagged non-Hindi file (original-language releases carry no "English" tag).
     # Only files proven to have no English audio and no English subtitles (vault_noeng) are skipped.
-    bad = set() if al else set(state.get("vault_noeng") or [])
+    bad = set() if (al or anime) else set(state.get("vault_noeng") or [])   # anime: Japanese-only files are re-checked for ESUB
+    if anime: bad |= set(state.get("vault_noesub") or [])   # render proved: no English audio and no Japanese + ESUB
     bad |= set(state.get("vault_lowres") or [])   # files render already rejected as low resolution
     bad |= _skip_vault_ids()                      # per-job failed files being retried
     bad |= set(state.get("vault_hsub") or [])       # files render found burned-in subtitles in
@@ -288,7 +302,7 @@ async def from_vault(c, vault, plan, ep, state):
         lbl = i["name"] + " " + i["caption"]
         # "Org Hindi" releases carry the original audio too, so do not skip them just because Hindi is in the name.
         org_dual = bool(re.search(r"\b(org|original)\b", lbl, re.I)) and not bool(re.search(r"\b(japanese|jap|jpn)\b", lbl, re.I))
-        if not al and ((_is_hindi_only(lbl) and not org_dual) or (m.id in anyl and m.id not in eng_ids)): continue
+        if not al and ((_label_lang_skip(lbl, plan) and not org_dual) or (m.id in anyl and m.id not in eng_ids)): continue
         # never a trailer/teaser/short clip as the source (it carries logos and wrong shots): name check + real length check
         if HS.filename_has_hardsub(lbl): log("HSUB:reject"); continue
         if BAD.search(lbl) or (i["size"] or 0) < (MIN_EP if ep is not None else MIN_MOVIE): continue
@@ -296,12 +310,16 @@ async def from_vault(c, vault, plan, ep, state):
         if not matches(plan, lbl, ep, loose=True): continue
         # Verify dialogue-edit vault files actually have English audio (skips cached Japanese-only files).
         if not al:
-            lc = await _lang_check(c, m)
+            lc = await (_lang_check(c, m, allow_jpn_esub=True) if anime else _lang_check(c, m))
             if lc == "no":
                 noeng = set(state.get("vault_noeng") or [])
                 noeng.add(m.id)
                 state["vault_noeng"] = sorted(noeng)[-500:]
                 log("V:noeng")
+                continue
+            if anime and (lc == "jpn_esub" or (lc == "unk" and JPN_TAG.search(lbl.replace(".", " ").replace("_", " ")))):
+                # BiBi Dec 21: anime still prefers English audio -> the newest Japanese + ESUB file is only the fallback
+                if second is None: second = m.id; log("V:jpnesub")
                 continue
         # Telegram returns the newest messages first. The first matching file is the newest one,
         # which is the file he just added to Raw_Media_Vault.
@@ -426,7 +444,7 @@ def _parse_candidates(reply, plan, ep, loose, skip_hashes=None):
 LANG_NON_EN = re.compile(r"\b(hin|hindi|tam|tamil|tel|telugu|mal|kan|ben|urd|mar|guj|pan|jpn|ja|japanese|kor|ko|spa|es|fre|fra|fr|ger|deu|de|ita|it|rus|ru|chi|zho|zh|por|pt|ara|tha|ind|vie|tur|pol)\b", re.I)
 LANG_EN = re.compile(r"\b(eng|en|english)\b", re.I)
 
-async def _lang_check(c, msg):
+async def _lang_check(c, msg, allow_jpn_esub=False):
     """Userbot-side language check right when the bot sends a file: reads only the first few MB
     (MKV/MP4 headers hold the track list), never the whole file.
     'eng' = English audio inside (including Multi Audio with English); 'no' = non-English audio only (e.g. Japanese/Hindi); 'unk' = untagged."""
@@ -445,15 +463,27 @@ async def _lang_check(c, msg):
     finally:
         try: os.remove(tmp)
         except OSError: pass
+    nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or ""))
+    return classify_lang(ss, nm, allow_jpn_esub)
+
+def classify_lang(ss, nm="", allow_jpn_esub=False):
+    """pure: ffprobe streams (+ file name / caption) -> 'eng' | 'jpn_esub' | 'no' | 'unk'.
+    'jpn_esub' only for anime plans (allow_jpn_esub): no English audio, but a Japanese audio track AND an English soft
+    (container text) subtitle track. Hindi-only audio is 'no' even with English subtitles."""
     def tag(s): return ((s.get("tags") or {}).get("language", "") + " " + (s.get("tags") or {}).get("title", "")).lower()
     auds = [tag(s) for s in ss if s.get("codec_type") == "audio"]
-    # BiBi Dec 18: dialogue edits require English audio (never Japanese-only audio, even if English subs exist).
-    # Multi-audio files (e.g. Hindi + Japanese + English) pass here because one audio stream is English.
+    # BiBi Dec 18: dialogue edits require English audio. Multi-audio files (e.g. Hindi + Japanese + English) pass here
+    # because one audio stream is English. English audio always wins, also for anime.
     if any(LANG_EN.search(t) for t in auds): return "eng"
+    # BiBi Dec 21: anime may use the Japanese track when English soft subtitles are inside the file.
+    if allow_jpn_esub and jpn_esub_tracks(ss): return "jpn_esub"
     if auds and all(LANG_NON_EN.search(t) for t in auds): return "no"
     if any(LANG_NON_EN.search(t) for t in auds) and not any(not t.strip() for t in auds): return "no"
-    nm = ((getattr(getattr(msg, "file", None), "name", "") or "") + " " + (msg.message or "")).replace(".", " ").replace("_", " ")
+    nm = (nm or "").replace(".", " ").replace("_", " ")
     if HINDI_ONLY.search(nm) and not ENG_TAG.search(nm):
+        # track list unreadable (header too short / index at the end): an anime file labelled Japanese + ESUB is let
+        # through; the render reads the real tracks again and fails 'noeng' (next file) when they are not there.
+        if allow_jpn_esub and not auds and JPN_TAG.search(nm) and ESUB_TAG.search(nm): return "unk"
         return "no"                              # Hindi/Japanese/other-language-only release: blocked for good
     return "unk"
 
@@ -519,7 +549,8 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
             break
     if not cands: return None
     msg = None; best_hd = None
-    for _, line, action, reply_msg in cands[:5]:   # try up to 5 files per bot before falling back to next bot
+    jpn_fb = None   # anime: Japanese audio + English soft subtitles file, used only when no English-audio file comes
+    for ci_, (_, line, action, reply_msg) in enumerate(cands[:5]):   # try up to 5 files per bot before falling back to next bot
         note(stage="fetch", pick=line)
         last2 = await c.get_messages(bot, limit=1); base2 = max(reply_msg.id, last2[0].id if last2 else 0)
         await asyncio.sleep(random.uniform(5, 12))
@@ -570,14 +601,26 @@ async def _from_one_bot(c, vault, plan, ep, state, bname):
         if _is_1080_ok(vi):
             if any_lang(plan):                   # music_only: any audio language is fine
                 msg = got; break
-            lc = await _lang_check(c, got); log(f"B:lang:{lc}")
+            lc = await (_lang_check(c, got, allow_jpn_esub=True) if is_anime(plan) else _lang_check(c, got)); log(f"B:lang:{lc}")
             if lc == "no":                       # no English audio (e.g. Japanese/Hindi only): try the next file, never store it
                 state["_lang_rej"] = int(state.get("_lang_rej") or 0) + 1
                 note(stage="fetch", rejected_noeng=vi.get("name")); continue
+            if lc == "jpn_esub":
+                # BiBi Dec 21: English audio is still preferred for anime. Keep this file and try the remaining
+                # candidates whose label does not name Hindi/Japanese first; none left -> use this file.
+                if jpn_fb is None: jpn_fb = (got, line)
+                if any(not _is_hindi_only(l2) for _k2, l2, _a2, _r2 in cands[ci_ + 1:5]):
+                    log("B:jpnesub:fb"); continue
+                got, line = jpn_fb
+            state["_last_lang"] = lc
             try: json.dump({"pick_hash": _pick_hash(line)}, open("last_pick.json", "w"))
             except OSError: pass
             msg = got; break
         log("B:lowres"); note(stage="fetch", rejected_lowres={"w": vi.get("w"), "h": vi.get("h")})
+    if msg is None and jpn_fb is not None:
+        msg, line = jpn_fb; state["_last_lang"] = "jpn_esub"; log("B:jpnesub")
+        try: json.dump({"pick_hash": _pick_hash(line)}, open("last_pick.json", "w"))
+        except OSError: pass
     if msg is None: return None
     await nap()
     try:
@@ -608,7 +651,7 @@ async def main():
             log("V:miss"); mid = await from_bot(c, vault, plan, ep, state)
             if mid:
                 state["vault_index"][key] = mid
-                lk = "vault_anylang_ids" if any_lang(plan) else "vault_eng_ids"   # music_only files are not language-checked
+                lk = "vault_anylang_ids" if any_lang(plan) else ("vault_jpnesub_ids" if state.pop("_last_lang", None) == "jpn_esub" else "vault_eng_ids")   # music_only files are not language-checked
                 ids_ = set(state.get(lk) or [])
                 ids_.add(mid)
                 state[lk] = sorted(ids_)[-500:]
@@ -624,6 +667,7 @@ async def main():
     state.pop("_hit_cap", None)
     save_enc("data/state.enc", state)
     await c.disconnect()
+    if is_anime(plan): plan["allow_jpn_esub"] = True     # render: Japanese audio + English soft subtitles allowed
     blob = enc_bytes(json.dumps({"plan": plan, "vault_ids": ids, "artifact": os.environ.get("WANT_ARTIFACT") == "1"}).encode()).decode()
     if os.environ.get("INLINE_RENDER") == "1":      # queue runner renders next, in the same job (no dispatch)
         open("render_blob.txt", "w").write(blob); log("R:inline")

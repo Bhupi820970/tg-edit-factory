@@ -450,7 +450,7 @@ LAST_E = ""
 # BiBi Dec 18: a failed job is skipped, he gets a short Hinglish note in Saved Messages, and the batch goes on.
 WHY_MSG = {"nomedia": "teeno bots pe file nahi mili (ya English audio wali file nahi mili)",
            "nomedia_any": "teeno bots pe file nahi mili",
-           "noeng": "file mein asli English audio nahi mila (sirf Hindi/Japanese tha)",
+           "noeng": "file mein asli English audio nahi mila (sirf Hindi/Japanese tha; anime ke liye Japanese audio + English subtitles bhi file ke andar nahi the)",
            "noengsrc": "bot ne file di, lekin har file mein sirf Japanese/Hindi audio tha (English audio wali file kisi bot pe nahi mili)",
            "dlgplan": "plan file ki dialogue line is movie/episode ke subtitles mein hai hi nahi (plan ki line galat hai), isliye edit nahi bana",
            "short": "plan ka scene + montage 25 second se chhota ban raha tha aur usi scene ka aage/peeche ka hissa bhi nahi mila",
@@ -501,6 +501,11 @@ def process(plan, fid, n, state_marks=True):
     last_code = "render"
     for try_idx in range(MAX_FILE_RETRIES + 1):
         cleanup()
+        try:
+            from common import is_anime
+            if is_anime(plan): plan["allow_jpn_esub"] = True    # BiBi Dec 21: anime -> Japanese audio + ESUB allowed
+        except Exception:
+            pass
         json.dump(plan, open(os.path.join(ROOT, "plan.json"), "w"))
         LAST_E = ""
         fetch_env = {"INLINE_RENDER": "1"}
@@ -533,6 +538,8 @@ def process(plan, fid, n, state_marks=True):
             _blacklist_vault_ids("vault_lowres", bad_ids)
         elif code == "noeng":
             _blacklist_vault_ids("vault_noeng", bad_ids)
+            if plan.get("allow_jpn_esub"):   # anime: the render found no Japanese audio + English soft subtitles either
+                _blacklist_vault_ids("vault_noesub", bad_ids)
         elif code == "hsub":
             _blacklist_vault_ids("vault_hsub", bad_ids)   # burned-in subtitles: never picked again
         # On file-specific failure (noeng/dlg/lowres), skip this file and retry with the next candidate/bot
