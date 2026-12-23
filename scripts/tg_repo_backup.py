@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -59,6 +60,13 @@ TARGETS = [
     ("Backup - grok-riyo", "grok-riyo", "HEAD", "grok-riyo", "grok-riyo complete backup"),
     ("Backup - animation", "animation", "HEAD", "animation", "animation complete backup"),
     ("Backup - hyperframes", "hyperframes", "HEAD", "hyperframes", "hyperframes complete backup"),
+    ("Backup - app", "app", "HEAD", "app", "app complete backup"),
+    ("Backup - full-animated-videos", "full-animated-videos", "HEAD", "full-animated-videos", "full-animated-videos complete backup"),
+    ("Backup - animated", "animated", "HEAD", "animated", "animated complete backup"),
+    ("Backup - gemini-grok-multi-chat", "gemini-grok-multi-chat", "HEAD", "gemini-grok-multi-chat", "gemini-grok-multi-chat complete backup"),
+    ("Backup - gemini-grok-bridge", "gemini-grok-bridge", "HEAD", "gemini-grok-bridge", "gemini-grok-bridge complete backup"),
+    ("Backup - podcast", "podcast", "HEAD", "podcast", "podcast complete backup"),
+    ("Backup - gemi-agent", "gemi-agent", "HEAD", "gemi-agent", "gemi-agent complete backup"),
 ]
 
 TOPICS = [
@@ -140,7 +148,7 @@ async def get_topic_map(c, ch):
 async def ensure_forum_channel(c, have, title, about):
     if title in have:
         ch = have[title]
-        print(f"CH:exists:{title}", flush=True)
+        print(f"CH:exists", flush=True)
     else:
         res = await safe_tg(
             lambda: c(functions.channels.CreateChannelRequest(
@@ -150,7 +158,7 @@ async def ensure_forum_channel(c, have, title, about):
         )
         ch = res.chats[0]
         have[title] = ch
-        print(f"CH:new:{title}", flush=True)
+        print(f"CH:new", flush=True)
         await asyncio.sleep(2.0)
 
     tmap = await get_topic_map(c, ch)
@@ -230,8 +238,17 @@ def prepare_repo_artifacts(repo: str, ref: str, slug: str, work_root: Path):
     out_dir = work_root / f"out_{slug}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    tok = os.environ.get("GH_PAT", "").strip()
     url = f"https://github.com/{OWNER}/{repo}.git"
-    run_cmd(["git", "clone", "--no-single-branch", url, str(repo_dir)])
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    cmd = ["git", "clone", "--no-single-branch"]
+    if tok:
+        import base64 as _b64
+        hdr = "Authorization: Basic " + _b64.b64encode(f"x-access-token:{tok}".encode()).decode()
+        cmd += ["-c", "http.extraheader=" + hdr]
+    r = subprocess.run(cmd + [url, str(repo_dir)], capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(f"clone failed ({r.returncode})")
 
     if ref != "HEAD":
         run_cmd(["git", "checkout", "-B", "backup-snapshot", ref], cwd=repo_dir)
@@ -466,6 +483,134 @@ async def update_backups_folder(c, backup_channels):
         print(f"FOLDER:Backups:warn:{type(e).__name__}", flush=True)
 
 
+# ---------------- Media copy: one private forum channel with one topic per media source ----------------
+MEDIA_TITLE = "Backup - skywalker media (4K, Raw, Data)"
+MEDIA_SOURCES = [
+    ("01 4K Outputs", "Skywalker Final 4K", False),
+    ("02 Raw Sources", "Skywalker_Vault", False),
+    ("03 Data", "Skywalker_Data", False),
+    ("04 Older Vault Renders", "Vault Skywalker", True),
+]
+MEDIA_TOPICS = [t for t, _, _ in MEDIA_SOURCES]
+
+
+def _norm_title(t):
+    return (t or "").strip().lower()
+
+
+async def _doc_ids_in_topic(c, ch, tid):
+    ids = set()
+    async for m in c.iter_messages(ch, reply_to=tid, limit=None):
+        if m.document:
+            ids.add(m.document.id)
+    return ids
+
+
+async def copy_media(c, have, summary, backup_channels, all_chats):
+    global TOPICS
+    saved = TOPICS
+    TOPICS = MEDIA_TOPICS
+    try:
+        ch, tmap = await ensure_forum_channel(c, have, MEDIA_TITLE, "Media copies: 4K outputs, raw sources, data, older vault renders. Originals untouched.")
+    finally:
+        TOPICS = saved
+    backup_channels.append(ch)
+    by_title = {}
+    for name, ent in all_chats:
+        by_title.setdefault(_norm_title(name), []).append(ent)
+    for topic, src_title, want_forum in MEDIA_SOURCES:
+        rec = {"channel": MEDIA_TITLE, "topic": topic, "status": "ok"}
+        try:
+            cands = by_title.get(_norm_title(src_title), [])
+            src = None
+            for e in cands:
+                if bool(getattr(e, "forum", False)) == want_forum:
+                    src = e
+                    break
+            if src is None and cands:
+                src = cands[0]
+            if src is None:
+                rec["status"] = "source_not_found"
+                summary.append(rec)
+                print(f"MEDIA:{topic[:2]}:source_not_found", flush=True)
+                continue
+            tid = tmap[topic]
+            already = await _doc_ids_in_topic(c, ch, tid)
+            todo = []
+            total = 0
+            total_bytes = 0
+            async for m in c.iter_messages(src, limit=None, reverse=True):
+                if not m.document:
+                    continue
+                total += 1
+                total_bytes += m.document.size or 0
+                if m.document.id not in already:
+                    todo.append(m.id)
+            copied = 0
+            for i in range(0, len(todo), 100):
+                batch = todo[i:i + 100]
+                await safe_tg(lambda b=batch: c(functions.messages.ForwardMessagesRequest(
+                    from_peer=src, id=b, to_peer=ch, top_msg_id=tid,
+                    random_id=[random.getrandbits(63) for _ in b], drop_author=True,
+                )), f"fwd:{topic[:2]}")
+                copied += len(batch)
+                await asyncio.sleep(2.0)
+            after = await _doc_ids_in_topic(c, ch, tid)
+            rec.update({"source_files": total, "source_mb": round(total_bytes / 1e6), "copied_now": copied,
+                        "already_there": total - len(todo), "in_topic_after": len(after)})
+            print(f"MEDIA:{topic[:2]}:src={total}:copied={copied}:after={len(after)}", flush=True)
+        except Exception as e:
+            rec["status"] = f"error:{type(e).__name__}"
+            print(f"MEDIA:{topic[:2]}:ERR:{type(e).__name__}", flush=True)
+        summary.append(rec)
+
+
+async def check_songs(c, have, all_chats, summary):
+    """Read-only: list song durations in the songs forum; flag clips shorter than 70 s."""
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename
+    rec = {"songs_check": True, "songs": []}
+    try:
+        src = None
+        for name, ent in all_chats:
+            if _norm_title(name) == "skywalker songs" and getattr(ent, "forum", False):
+                src = ent
+        if src is None:
+            rec["status"] = "songs_group_not_found"
+        else:
+            tmap = await get_topic_map(c, src)
+            tname = {v: k for k, v in tmap.items()}
+            async for m in c.iter_messages(src, limit=None):
+                if not m.document:
+                    continue
+                fname = ""; dur = None
+                for a in m.document.attributes:
+                    if isinstance(a, DocumentAttributeFilename):
+                        fname = a.file_name
+                    if isinstance(a, DocumentAttributeAudio):
+                        dur = a.duration
+                if dur is None:
+                    # estimate from size is unreliable; download small file and probe
+                    try:
+                        with tempfile.TemporaryDirectory() as td:
+                            fp = await c.download_media(m, file=td)
+                            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", fp],
+                                                 capture_output=True, text=True)
+                            dur = round(float(out.stdout.strip()), 1) if out.stdout.strip() else None
+                    except Exception:
+                        dur = None
+                rt = getattr(m, "reply_to", None)
+                top = (getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None)) if rt else None
+                rec["songs"].append({"msg": m.id, "file": fname, "seconds": dur, "topic": tname.get(top),
+                                      "mb": round((m.document.size or 0) / 1e6, 1),
+                                      "short": (dur is not None and dur < 70)})
+            rec["status"] = "ok"
+    except Exception as e:
+        rec["status"] = f"error:{type(e).__name__}"
+    short_n = sum(1 for x in rec["songs"] if x["short"])
+    print(f"SONGS:n={len(rec['songs'])}:short={short_n}:unknown={sum(1 for x in rec['songs'] if x['seconds'] is None)}", flush=True)
+    summary.append(rec)
+
+
 async def main():
     c = TelegramClient(
         StringSession(os.environ["TG_SESSION"]),
@@ -475,6 +620,7 @@ async def main():
     await c.connect()
     dialogs = await safe_tg(lambda: c.get_dialogs(), "get_dialogs")
     have = {d.name: d.entity for d in dialogs if d.is_channel}
+    all_chats = [(d.name, d.entity) for d in dialogs if d.is_channel or d.is_group]
 
     summary = []
     backup_channels = []
@@ -509,14 +655,33 @@ async def main():
                 print(f"ERR:{slug}:{type(e).__name__}:{str(e)[:120]}", flush=True)
                 summary.append({"channel": title, "repo": repo, "ref": ref, "status": f"error:{type(e).__name__}"})
 
+    if not ONLY or "media" in ONLY:
+        await copy_media(c, have, summary, backup_channels, all_chats)
+    await check_songs(c, have, all_chats, summary)
+
     if backup_channels:
         await update_backups_folder(c, backup_channels)
 
-    Path("backup_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    ok_n = sum(1 for x in summary if x.get("status") == "ok")
-    print(f"ALL_DONE:{ok_n}/{len(summary)}", flush=True)
+    public = []
+    for i, x in enumerate(summary):
+        y = {k: v for k, v in x.items() if k not in ("channel", "songs")}
+        if "topic" in y:
+            y["topic"] = str(y["topic"])[:2]
+        y["n"] = i + 1
+        public.append(y)
+    Path("backup_summary.json").write_text(json.dumps(public, indent=2), encoding="utf-8")
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from common import write_report, note
+        note(summary=summary)
+        write_report("backup_report.enc")
+    except Exception as e:
+        print(f"REPORT:warn:{type(e).__name__}", flush=True)
+    counted = [x for x in summary if not x.get("songs_check")]
+    ok_n = sum(1 for x in counted if x.get("status") == "ok")
+    print(f"ALL_DONE:{ok_n}/{len(counted)}", flush=True)
     await c.disconnect()
-    if ok_n < len(summary):
+    if ok_n < len(counted):
         raise SystemExit(1)
 
 
