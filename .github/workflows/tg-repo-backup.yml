@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Optional comma-separated repo names or slugs (empty = all 12)"
+        description: "Optional comma-separated repo names or slugs (empty = all)"
         required: false
         default: ""
       mode:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 300
     concurrency:
       group: telegram
       cancel-in-progress: false
@@ -45,11 +45,14 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           GH_OWNER: Bhupi820970
+          GH_PAT: ${{ secrets.GH_PAT }}
           ONLY: ${{ inputs.only }}
         run: python -u scripts/tg_repo_backup.py
       - uses: actions/upload-artifact@v4
         if: always() && inputs.mode != 'inventory'
         with:
           name: backup-summary
-          path: backup_summary.json
+          path: |
+            backup_summary.json
+            backup_report.enc
           retention-days: 7
