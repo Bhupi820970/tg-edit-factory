@@ -325,7 +325,8 @@ def check():
     today = datetime.date.today().isoformat()
     if not manual:
         if time.time() - state.get("auth_fail", 0) < AUTH_BACKOFF: log("Q:halt"); return set_output(0)
-        if state.get("cap_day") == today: log("Q:capday"); return set_output(0)
+        used_today = int(state.get("dms") or 0) if state.get("day") == today else 0
+        if state.get("cap_day") == today and used_today >= 200: log("Q:capday"); return set_output(0)
         try:
             if other_active_runs(): log("Q:busy"); return set_output(0)
         except Exception: log("Q:busy?")        # can't tell -> the shared concurrency group still keeps it serial
@@ -365,7 +366,8 @@ def watch_tick():
     state = load_enc("data/state.enc", {})
     today = datetime.date.today().isoformat()
     if time.time() - state.get("auth_fail", 0) < AUTH_BACKOFF: log("W:halt"); return "halt"
-    if state.get("cap_day") == today: log("W:capday"); return "capday"
+    used_today = int(state.get("dms") or 0) if state.get("day") == today else 0
+    if state.get("cap_day") == today and used_today >= 200: log("W:capday"); return "capday"
     d, files = list_drive()
     if files is None: return "nodrive"
     state = migrate(state, files)
