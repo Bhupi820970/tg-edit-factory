@@ -1,0 +1,8 @@
+{
+  "note": "Permanently banned songs. Never used, even when a plan names one: the edit is still made with another catalog song that fits the plan's mood. all_of = every word must be present, so another song that only shares the title word is not banned. Slowed / sped-up copies are banned too.",
+  "entries": [
+    {
+      "all_of": ["britney", "criminal"]
+    }
+  ]
+}

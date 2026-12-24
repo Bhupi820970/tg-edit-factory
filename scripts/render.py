@@ -856,6 +856,38 @@ def final_qa_check(out_path, plan, qa_dict=None, info=None):
     note(stage="final_qa", ok=True, dur=round(dur, 2), w=w, h=h)
     return True
 
+# Permanently banned songs (config/song_denylist.json). A plan that names one still gets its edit, with another
+# catalog song that fits the plan's mood instead.
+def song_banned(text):
+    blob = re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+    if not blob: return False
+    try:
+        entries = json.load(open(os.path.join(ROOT, "config", "song_denylist.json"))).get("entries") or []
+    except Exception:
+        entries = [{"all_of": ["britney", "criminal"]}]
+    for e in entries:
+        need = [re.sub(r"[^a-z0-9]+", "", str(x).lower()) for x in (e.get("all_of") or [])]
+        need = [x for x in need if x]
+        if need and all(x in blob for x in need): return True
+        for k in ("name", "file"):
+            v = re.sub(r"[^a-z0-9]+", "", str(e.get(k) or "").lower())
+            if len(v) >= 8 and v in blob: return True
+    return False
+
+def song_entry_banned(s):
+    return bool(s) and song_banned(" ".join(str(s.get(k) or "") for k in ("name", "file", "artist", "title")))
+
+def mood_replacement_song(catalog, plan):
+    """allowed catalog song closest to the plan's song mood (same vibe first, else any allowed song)."""
+    songs = [s for s in (catalog.get("songs") or []) if not song_entry_banned(s) and s.get("tg_message_id")]
+    if not songs: return None
+    sp = plan.get("song") or {}
+    want = set(norm(" ".join(str(sp.get(k) or "") for k in ("mood", "song_mood", "vibe"))).split())
+    def score(s):
+        return len(want & set(norm(str(s.get("vibe") or "") + " " + str(s.get("name") or "")).split()))
+    best = max(score(s) for s in songs)
+    return [s for s in songs if score(s) == best][0]
+
 async def tg_part(blob):
     from common import tg_client, channels
     from plan_tools import validate, add_history
@@ -870,11 +902,18 @@ async def tg_part(blob):
         entry = next((s for s in catalog["songs"] if norm(s["name"]) == nm), None) or \
                 next((s for s in catalog["songs"] if nm[:20] and nm[:20] in norm(s["name"])), None)
         if entry: note(stage="song", resolved_by_name=entry["id"]); log("G:name")
-    if entry is None and plan["song"].get("name"):    # not in the catalog yet: fetch the named song (never a random substitute)
+    if entry is None and plan["song"].get("name") and not song_banned(plan["song"].get("name")):    # not in the catalog yet: fetch the named song (never a random substitute)
         entry = await fetch_song(plan["song"]["name"], catalog)
-    if entry is None:
+    if song_banned(plan["song"].get("name")) or song_entry_banned(entry):
+        # banned song: never fetch or use it; swap in an allowed mood-matching catalog song, never cancel the edit
+        entry = mood_replacement_song(catalog, plan)
+        log("G:banned->swap"); note(stage="song", banned_song_replaced=bool(entry), replacement=(entry or {}).get("id"))
+        if entry is None: log("E:song"); raise RuntimeError("song not found")
+        plan["_song_fallback"] = True
+    elif entry is None:
         if plan["song"].get("name"): log("E:song"); raise RuntimeError("song not found")
-        entry = random.choice(catalog["songs"]); note(stage="song", fallback=entry["id"]); log("G:fb")
+        allowed_songs = [s for s in catalog["songs"] if not song_entry_banned(s)] or catalog["songs"]
+        entry = random.choice(allowed_songs); note(stage="song", fallback=entry["id"]); log("G:fb")
     c = await tg_client(); ch = await channels(c)
     srcs = {}; servers = []; src_fps = {}; src_names = {}
     for k, mid in ids.items():
