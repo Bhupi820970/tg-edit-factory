@@ -112,7 +112,9 @@ jobs:
           FAILED_PLANS_CHAT_ID: ${{ secrets.FAILED_PLANS_CHAT_ID }}
           FAILED_PLANS_TOPIC_TGEF: ${{ secrets.FAILED_PLANS_TOPIC_TGEF }}
           PLAN_RUN: "1"
-        run: nice -n 5 python -u scripts/plan_queue.py run
+        run: |
+          timeout 600 python -u scripts/notify.py --setup || echo "N:setupx"
+          nice -n 5 python -u scripts/plan_queue.py run
       - name: Save state + wipe
         if: always()
         run: |
