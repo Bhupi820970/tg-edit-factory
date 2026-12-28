@@ -41,6 +41,7 @@ jobs:
           TG_SESSION: ${{ secrets.TG_SESSION }}
           PRIMARY_FILTER_BOT: ${{ secrets.PRIMARY_FILTER_BOT }}
           FILTER_BOT: ${{ secrets.FILTER_BOT }}
+          FALLBACK_FILTER_BOTS: ${{ secrets.FALLBACK_FILTER_BOTS }}
           ONLY: ${{ inputs.only }}
           DUMP: ${{ inputs.dump }}
           TPL_DUMP_KEY: ${{ secrets.TPL_DUMP_KEY }}
@@ -48,7 +49,7 @@ jobs:
           POST_4K: "0"
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::add-mask::$PRIMARY_FILTER_BOT"; echo "::add-mask::$FILTER_BOT"
+          echo "::add-mask::$PRIMARY_FILTER_BOT"; echo "::add-mask::$FILTER_BOT"; echo "::add-mask::$FALLBACK_FILTER_BOTS"
           python -u scripts/tpl_demo.py
       - name: Analysis copy
         if: inputs.dump == '1'

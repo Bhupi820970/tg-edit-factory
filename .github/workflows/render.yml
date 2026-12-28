@@ -39,6 +39,7 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           DATA_KEY: ${{ secrets.DATA_KEY }}
+          SONG_BOT: ${{ secrets.SONG_BOT }}
           OPENSUBTITLES_API_KEY: ${{ secrets.OPENSUBTITLES_API_KEY }}
           OPENSUBTITLES_API_KEY_1: ${{ secrets.OPENSUBTITLES_API_KEY_1 }}
           OPENSUBTITLES_API_KEY_2: ${{ secrets.OPENSUBTITLES_API_KEY_2 }}
@@ -51,7 +52,7 @@ jobs:
         run: |
           rm -rf work final.mp4
           git config user.name "tgef-bot"; git config user.email "tgef-bot@users.noreply.github.com"
-          git add data/history.enc || true
+          git add data/history.enc data/songs_catalog.enc || true
           git diff --cached --quiet || (git commit -qm "history" && git pull -q --rebase && git push -q)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
