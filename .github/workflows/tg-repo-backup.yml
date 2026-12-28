@@ -7,9 +7,13 @@ on:
         required: false
         default: ""
       mode:
-        description: "backup (default) or inventory (read-only listing)"
+        description: "backup (default), artifacts, releases, or inventory"
         required: false
         default: "backup"
+      max_release_repo_gb:
+        description: "Max GB per repo for release asset upload (0 = unlimited)"
+        required: false
+        default: "5"
 permissions:
   contents: read
 jobs:
@@ -24,7 +28,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-      - run: pip install -q telethon cryptg pynacl
+      - run: pip install -q telethon cryptg pynacl requests
       - name: Inventory (read-only)
         if: inputs.mode == 'inventory'
         env:
@@ -32,13 +36,13 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
         run: python -u scripts/tg_backup_inventory.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: inputs.mode == 'inventory'
         with:
           name: backup-inventory
           path: inv_report.enc
           retention-days: 2
-      - name: Backup all repos to Telegram
+      - name: Run Telegram Backup
         if: inputs.mode != 'inventory'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -47,6 +51,8 @@ jobs:
           GH_OWNER: Bhupi820970
           GH_PAT: ${{ secrets.GH_PAT }}
           ONLY: ${{ inputs.only }}
+          MODE: ${{ inputs.mode }}
+          MAX_RELEASE_REPO_GB: ${{ inputs.max_release_repo_gb }}
         run: python -u scripts/tg_repo_backup.py
       - name: Encrypt artifact 6
         id: encrypt_artifact_6
@@ -59,7 +65,7 @@ jobs:
             backup_report.enc
         run: |
           python3 "$GITHUB_WORKSPACE/.github/private-artifacts/artifacts.py" encrypt "$RUNNER_TEMP/private-artifact-6"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && inputs.mode != 'inventory'
         with:
           name: backup-summary
