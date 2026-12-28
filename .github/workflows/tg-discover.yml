@@ -26,5 +26,5 @@ jobs:
       - name: Encrypt
         env: { DISCOVER_KEY: "${{ secrets.DISCOVER_KEY }}" }
         run: openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DISCOVER_KEY -in discover.json -out discover.enc && rm discover.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: discover, path: discover.enc, retention-days: 2 }

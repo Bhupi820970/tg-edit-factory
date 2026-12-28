@@ -29,7 +29,7 @@ jobs:
           ADMIN_USER: ${{ inputs.admin_user }}
           MODE: ${{ inputs.mode }}
         run: python -u scripts/tg_admin2_tmp.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: admin-report
