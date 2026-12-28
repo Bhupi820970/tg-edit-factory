@@ -111,6 +111,7 @@ jobs:
           ONLY_NAME: ${{ inputs.only_name }}
           FAILED_PLANS_CHAT_ID: ${{ secrets.FAILED_PLANS_CHAT_ID }}
           FAILED_PLANS_TOPIC_TGEF: ${{ secrets.FAILED_PLANS_TOPIC_TGEF }}
+          TEMP_VAULT_CHAT_ID: ${{ secrets.TEMP_VAULT_CHAT_ID }}
           PLAN_RUN: "1"
         run: |
           timeout 600 python -u scripts/notify.py --setup || echo "N:setupx"
