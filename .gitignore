@@ -9,3 +9,8 @@ report_*.enc
 plan.json
 no_plan
 pack.enc
+clone_work/
+node_modules/
+*.mp4
+*.mkv
+*.mov
