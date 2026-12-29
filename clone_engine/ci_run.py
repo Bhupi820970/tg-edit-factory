@@ -115,7 +115,7 @@ def main():
     t_all = time.time()
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(INDEX_DIR, exist_ok=True)
-    chat = env("TG_CHAT_ID", "-1005682528938")
+    chat = env("TG_CHAT_ID", "")
     msg = env("TG_MSG_ID")
     if not re.fullmatch(r"-?\d+", chat) or not re.fullmatch(r"\d+", msg):
         raise ValueError("tg_chat_id and tg_msg_id must be numbers")

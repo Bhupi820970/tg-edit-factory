@@ -63,7 +63,7 @@ async function runFfmpeg(url, job, copyCodec) {
   const msgId = parseInt(process.argv[2], 10);
   const jobsPath = process.argv[3];
   const copyCodec = process.argv.includes("--copy");
-  const chatArg = getArg("--chat", "-1005682528938");
+  const chatArg = getArg("--chat", process.env.TG_CHAT_ID || "");
   const concurrency = Math.max(1, Math.min(6, parseInt(getArg("--concurrency", "4"), 10)));
   const jobs = JSON.parse(fs.readFileSync(jobsPath, "utf8"));
 

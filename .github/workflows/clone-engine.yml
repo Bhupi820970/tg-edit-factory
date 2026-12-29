@@ -14,7 +14,7 @@ on:
       tg_chat_id:
         description: "Telegram chat id that holds the raw movie"
         required: false
-        default: "-1005682528938"
+        default: ""
       tg_msg_id:
         description: "Telegram message id of the raw movie"
         required: false
@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 180
     env:
       CLONE_INDEX_DIR: ${{ github.workspace }}/clone_engine/movie_index
-      OUT_CHAT: "-1005969051927"
+      OUT_CHAT: ${{ secrets.CLONE_OUT_CHAT }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -81,7 +81,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF_URL: ${{ inputs.ref_url }}
           REF_TG: ${{ inputs.ref_tg }}
-          TG_CHAT_ID: ${{ inputs.tg_chat_id }}
+          TG_CHAT_ID: ${{ inputs.tg_chat_id || secrets.CLONE_SRC_CHAT }}
           TG_MSG_ID: ${{ inputs.tg_msg_id }}
           LOGO: ${{ inputs.logo }}
           MOVIE_RANGES: ${{ inputs.movie_ranges }}

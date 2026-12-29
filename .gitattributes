@@ -1,6 +1,0 @@
-* filter=git-crypt diff=git-crypt
-.gitattributes !filter !diff
-.gitignore !filter !diff
-.github/** !filter !diff
-clone_engine/** !filter !diff
-logo_anim/** !filter !diff

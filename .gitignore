@@ -14,3 +14,4 @@ node_modules/
 *.mp4
 *.mkv
 *.mov
+clone_engine/movie_index/
